@@ -1,0 +1,98 @@
+{
+  "series": 256,
+  "dtw_memory_budget_bytes": 268435456,
+  "samples": [
+    {
+      "case": "cluster-exact",
+      "round": 0,
+      "seconds": 1.637250432,
+      "path_sha256": "460c2c08a91ed37a99c14564603b879e55c8a837ef3f1270c00ce2f98bf30102"
+    },
+    {
+      "case": "batch-exact-1",
+      "round": 0,
+      "seconds": 1.903515364,
+      "path_sha256": "460c2c08a91ed37a99c14564603b879e55c8a837ef3f1270c00ce2f98bf30102"
+    },
+    {
+      "case": "batch-exact-4",
+      "round": 0,
+      "seconds": 0.985726254,
+      "path_sha256": "460c2c08a91ed37a99c14564603b879e55c8a837ef3f1270c00ce2f98bf30102"
+    },
+    {
+      "case": "batch-fastdtw-4",
+      "round": 0,
+      "seconds": 0.85555035,
+      "path_sha256": "293641fdb36396a8569a20dbaa7e42f2706346ae057cbf9af5a551aff3b08452"
+    },
+    {
+      "case": "batch-fastdtw-4",
+      "round": 1,
+      "seconds": 0.795772989,
+      "path_sha256": "293641fdb36396a8569a20dbaa7e42f2706346ae057cbf9af5a551aff3b08452"
+    },
+    {
+      "case": "batch-exact-4",
+      "round": 1,
+      "seconds": 0.873793709,
+      "path_sha256": "460c2c08a91ed37a99c14564603b879e55c8a837ef3f1270c00ce2f98bf30102"
+    },
+    {
+      "case": "batch-exact-1",
+      "round": 1,
+      "seconds": 1.373186136,
+      "path_sha256": "460c2c08a91ed37a99c14564603b879e55c8a837ef3f1270c00ce2f98bf30102"
+    },
+    {
+      "case": "cluster-exact",
+      "round": 1,
+      "seconds": 1.396798964,
+      "path_sha256": "460c2c08a91ed37a99c14564603b879e55c8a837ef3f1270c00ce2f98bf30102"
+    },
+    {
+      "case": "cluster-exact",
+      "round": 2,
+      "seconds": 1.425223307,
+      "path_sha256": "460c2c08a91ed37a99c14564603b879e55c8a837ef3f1270c00ce2f98bf30102"
+    },
+    {
+      "case": "batch-exact-1",
+      "round": 2,
+      "seconds": 1.366866557,
+      "path_sha256": "460c2c08a91ed37a99c14564603b879e55c8a837ef3f1270c00ce2f98bf30102"
+    },
+    {
+      "case": "batch-exact-4",
+      "round": 2,
+      "seconds": 0.72814169,
+      "path_sha256": "460c2c08a91ed37a99c14564603b879e55c8a837ef3f1270c00ce2f98bf30102"
+    },
+    {
+      "case": "batch-fastdtw-4",
+      "round": 2,
+      "seconds": 0.695305854,
+      "path_sha256": "293641fdb36396a8569a20dbaa7e42f2706346ae057cbf9af5a551aff3b08452"
+    }
+  ],
+  "worker_budget": 8,
+  "kind": "synthetic-single-cluster-compute-and-store",
+  "median_seconds": {
+    "cluster-exact": 1.425223307,
+    "batch-exact-1": 1.373186136,
+    "batch-exact-4": 0.873793709,
+    "batch-fastdtw-4": 0.795772989
+  },
+  "length": 1024,
+  "notes": "Shared warmed JVM; one warmup per case, three alternating measurements; includes raw spooling, ordered merge and compression. Not a city workload or accuracy evaluation.",
+  "environment": {
+    "date": "2026-11-10",
+    "java": "IBM Semeru 21.0.8",
+    "scala": "3.3.9",
+    "heap_max_bytes": 1073741824,
+    "requested_parallel_workers": 4,
+    "fastdtw_radius": 1,
+    "batch_size": 16
+  },
+  "exact_batch_speedup": 1.6310752667595596
+}

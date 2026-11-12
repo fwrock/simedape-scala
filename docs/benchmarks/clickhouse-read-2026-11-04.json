@@ -1,0 +1,161 @@
+{
+  "measurements": [
+    {
+      "total_seconds": 2.415484596,
+      "headers_seconds": 0.042044296,
+      "response_bytes": 85169000,
+      "rows": 1000000,
+      "rows_per_second": 413995.6022307003,
+      "sampled_heap_peak_bytes": 511622952,
+      "format": "json",
+      "query_id": "2e480602-05f5-4a9a-95cf-9a5412861f5b",
+      "completed": true
+    },
+    {
+      "total_seconds": 1.163932561,
+      "headers_seconds": 0.040169211,
+      "response_bytes": 32779000,
+      "rows": 1000000,
+      "rows_per_second": 859156.306393597,
+      "sampled_heap_peak_bytes": 546131672,
+      "format": "rowbinary",
+      "query_id": "d4e76ece-45fa-4b88-963c-5d5fd944ca18",
+      "completed": true
+    },
+    {
+      "total_seconds": 1.016687525,
+      "headers_seconds": 0.035105076,
+      "response_bytes": 32779000,
+      "rows": 1000000,
+      "rows_per_second": 983586.3777319388,
+      "sampled_heap_peak_bytes": 586069496,
+      "format": "rowbinary",
+      "query_id": "e40f2b3a-dff2-43f6-840a-053dab45e91f",
+      "completed": true
+    },
+    {
+      "total_seconds": 2.237099657,
+      "headers_seconds": 0.058847736,
+      "response_bytes": 85169000,
+      "rows": 1000000,
+      "rows_per_second": 447007.3547554972,
+      "sampled_heap_peak_bytes": 705030960,
+      "format": "json",
+      "query_id": "4cd12636-377e-41e1-a31e-a60983ce4c65",
+      "completed": true
+    },
+    {
+      "total_seconds": 1.893702555,
+      "headers_seconds": 0.041292923,
+      "response_bytes": 85169000,
+      "rows": 1000000,
+      "rows_per_second": 528066.0351646408,
+      "sampled_heap_peak_bytes": 744714832,
+      "format": "json",
+      "query_id": "56e1007c-0812-4be9-b8be-051d6e22d306",
+      "completed": true
+    },
+    {
+      "total_seconds": 1.037941456,
+      "headers_seconds": 0.036833183,
+      "response_bytes": 32779000,
+      "rows": 1000000,
+      "rows_per_second": 963445.4758689203,
+      "sampled_heap_peak_bytes": 786268808,
+      "format": "rowbinary",
+      "query_id": "b605e78c-c814-486e-a543-bd14bd4cb9cf",
+      "completed": true
+    }
+  ],
+  "median_json_seconds": 2.237099657,
+  "dataset_sha256": "d6a07b460f154850f683405bb7f53044783b1c812cefe6411338a1ca6353ad0f",
+  "median_rowbinary_seconds": 1.037941456,
+  "median_speedup": 2.1553235436045632,
+  "server_query_log": [
+    {
+      "query_id": "2e480602-05f5-4a9a-95cf-9a5412861f5b",
+      "query_duration_ms": "2236",
+      "read_rows": "1000000",
+      "read_bytes": "62779000",
+      "result_rows": "1000000",
+      "result_bytes": "44860962",
+      "memory_usage": "58636533"
+    },
+    {
+      "query_id": "d4e76ece-45fa-4b88-963c-5d5fd944ca18",
+      "query_duration_ms": "919",
+      "read_rows": "1000000",
+      "read_bytes": "62779000",
+      "result_rows": "1000000",
+      "result_bytes": "63504418",
+      "memory_usage": "49409370"
+    },
+    {
+      "query_id": "e40f2b3a-dff2-43f6-840a-053dab45e91f",
+      "query_duration_ms": "784",
+      "read_rows": "1000000",
+      "read_bytes": "62779000",
+      "result_rows": "1000000",
+      "result_bytes": "63504418",
+      "memory_usage": "49580529"
+    },
+    {
+      "query_id": "4cd12636-377e-41e1-a31e-a60983ce4c65",
+      "query_duration_ms": "2083",
+      "read_rows": "1000000",
+      "read_bytes": "62779000",
+      "result_rows": "1000000",
+      "result_bytes": "44860962",
+      "memory_usage": "62157166"
+    },
+    {
+      "query_id": "56e1007c-0812-4be9-b8be-051d6e22d306",
+      "query_duration_ms": "1738",
+      "read_rows": "1000000",
+      "read_bytes": "62779000",
+      "result_rows": "1000000",
+      "result_bytes": "44860962",
+      "memory_usage": "62288238"
+    },
+    {
+      "query_id": "b605e78c-c814-486e-a543-bd14bd4cb9cf",
+      "query_duration_ms": "817",
+      "read_rows": "1000000",
+      "read_bytes": "62779000",
+      "result_rows": "1000000",
+      "result_bytes": "63504418",
+      "memory_usage": "49580561"
+    }
+  ],
+  "environment": {
+    "date": "2026-11-04",
+    "clickhouse_version": "24.8.14.39",
+    "image": "clickhouse/clickhouse-server:24.8",
+    "server_memory_limit_bytes": 2147483648,
+    "client_jvm": "IBM Semeru OpenJ9 21.0.8",
+    "scala": "3.3.9",
+    "transport": "loopback HTTP, uncompressed",
+    "cache": "one warmup per format, alternating measured order",
+    "repetitions_per_format": 3,
+    "host_logical_cpus": 12
+  },
+  "workload": {
+    "rows": 1000000,
+    "links": 1000,
+    "events_per_link": 1000,
+    "intervals": {
+      "start_time": 0,
+      "end_time": 1000,
+      "interval_size": 1000,
+      "sample_period": 0
+    },
+    "metadata": "CSV: links 0..999, length=100, capacity=20, freespeed=13.89",
+    "schema_sql": "CREATE TABLE events (simulation_id String, link_id String, tick UInt64, vehicle_id String, vehicle_count_on_link UInt32) ENGINE=MergeTree ORDER BY (simulation_id,link_id,tick)",
+    "insert_sql": "INSERT INTO events SELECT 'benchmark',toString(intDiv(number,1000)),number%1000,concat('vehicle-',toString(number%10000)),toUInt32(number%20) FROM numbers(1000000)"
+  },
+  "limitations": [
+    "Synthetic warm-cache read benchmark, not a city-scale or cold-disk workload.",
+    "Whole-JVM heap samples include other allocations and do not establish isolated memory savings.",
+    "Client total includes transfer, decoding and series construction; server duration can include waiting for the client."
+  ]
+}

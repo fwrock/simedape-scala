@@ -42,7 +42,15 @@ object AppGuardian:
       val nativeApi = new org.interscity.htc.parity.Api(java.nio.file.Path.of(sys.env.getOrElse("SIMEDAPE_STATE_DIR", "state")))(using ctx.system)
       import org.apache.pekko.http.scaladsl.server.Directives.concat
       val route = concat(Routes(gateway)(using ctx.system), nativeApi.route)
-      ctx.system.whenTerminated.onComplete(_ => nativeApi.close())(ctx.executionContext)
+      org.apache.pekko.actor.CoordinatedShutdown(ctx.system).addTask(
+        org.apache.pekko.actor.CoordinatedShutdown.PhaseBeforeActorSystemTerminate,
+        "drain-native-jobs",
+      ) { () =>
+        scala.concurrent.Future {
+          scala.concurrent.blocking(nativeApi.close())
+          org.apache.pekko.Done
+        }(scala.concurrent.ExecutionContext.global)
+      }
       HttpServer.bind(route, config.http)(using ctx.system)
 
       if config.http.autoStart then

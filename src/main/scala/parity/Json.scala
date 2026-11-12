@@ -12,7 +12,8 @@ object Json:
   def ints(values: Iterable[Int]): JsArray = JsArray(values.iterator.map(v => JsNumber(v)).toVector)
   def strings(values: Iterable[String]): JsArray = JsArray(values.iterator.map(JsString(_)).toVector)
   def read(path: Path): JsValue = Files.readString(path, UTF_8).parseJson
-  def write(path: Path, value: JsValue): Unit =
+  def write(path: Path, value: JsValue): Unit = Storage.writing(path,"Write JSON") { writeUnchecked(path,value) }
+  private def writeUnchecked(path: Path,value: JsValue): Unit =
     Files.createDirectories(path.toAbsolutePath.getParent)
     val temporary = Files.createTempFile(path.toAbsolutePath.getParent, ".write-", ".tmp")
     try

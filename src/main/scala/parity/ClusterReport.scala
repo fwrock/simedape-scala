@@ -23,10 +23,17 @@ object ClusterReport:
   def stats(xs: Iterable[Double]): JsObject =
     val v=xs.toVector
     obj("mean"->num(if v.isEmpty then 0 else v.sum/v.size),"median"->num(if v.isEmpty then 0 else Metrics.quantile(v,.5)),"p90"->num(if v.isEmpty then 0 else Metrics.quantile(v,.9)),"max"->num(v.maxOption.getOrElse(0.0)))
-  def build(model: TrainedModel,data: Prepared,top: Int=20): ClusterReport =
+  def build(model: TrainedModel,data: Prepared,top: Int=20,onPhase: PhaseProgress=>Unit=_=>(),check: ()=>Unit=()=>()): ClusterReport =
     val arrays=mutable.Map.empty[String,ReportArray]
     val n=model.size;val count=model.clusters.count;val length=model.length
-    val distances=Array.tabulate(n)(i=>math.sqrt(data.normalized(i).indices.map(j=>math.pow(data.normalized(i)(j)-model.clusters.centroids(model.clusters.labels(i))(j),2)).sum))
+    onPhase(PhaseProgress("diagnostics.distances",Some(0),Some(n.toLong),"series"))
+    val distances=Array.tabulate(n) { i=>
+      if i%4096==0 then
+        check();onPhase(PhaseProgress("diagnostics.distances",Some(i.toLong),Some(n.toLong),"series"))
+      math.sqrt(data.normalized(i).indices.map(j=>math.pow(data.normalized(i)(j)-model.clusters.centroids(model.clusters.labels(i))(j),2)).sum)
+    }
+    onPhase(PhaseProgress("diagnostics.distances",Some(n.toLong),Some(n.toLong),"series"))
+    onPhase(PhaseProgress("diagnostics.errors"))
     val rmse=Array.tabulate(n)(i=>distances(i)*data.stds(i)/math.sqrt(length))
     val relative=Array.tabulate(n)(i=>rmse(i)/math.max(math.abs(data.means(i)),1e-9)*100)
     arrays("distance")=ReportArray(Vector(n),distances);arrays("rmse")=ReportArray(Vector(n),rmse)
@@ -35,7 +42,9 @@ object ClusterReport:
       math.sqrt(a.indices.map(j=>math.pow(a(j)-b(j),2)).sum)
     }
     arrays("centroid_distance")=ReportArray(Vector(count,count),cd,"float64")
+    onPhase(PhaseProgress("diagnostics.clusters",Some(0),Some(count.toLong),"clusters"))
     val clusters=Vector.tabulate(count) { k=>
+      check();onPhase(PhaseProgress("diagnostics.clusters",Some(k.toLong),Some(count.toLong),"clusters"))
       val members=model.clusters.members(k).toVector;val sorted=members.sortBy(i=>(distances(i),i))
       val near=sorted.take(top);val far=sorted.reverse.take(top)
       for (kind,indices)<-Vector("near"->near,"far"->far) do
@@ -54,16 +63,18 @@ object ClusterReport:
         "histogram"->obj("counts"->ints(histogram.toVector),"edges"->arr(edges)),"nearest_cluster"->nearest.map(JsNumber(_)).getOrElse(JsNull),
         "nearest_cluster_distance"->nearest.map(j=>num(cd(k*count+j))).getOrElse(JsNull),"near"->examples(near),"far"->examples(far))
     }
+    onPhase(PhaseProgress("diagnostics.clusters",Some(count.toLong),Some(count.toLong),"clusters"))
+    onPhase(PhaseProgress("diagnostics.summary"))
     ClusterReport(obj("n_series"->JsNumber(n),"n_clusters"->JsNumber(count),"series_length"->JsNumber(length),"top"->JsNumber(top),"inertia"->num(distances.map(x=>x*x).sum),
       "overall"->obj("distance"->stats(distances.toVector),"rmse"->stats(rmse.toVector),"rel_error_pct"->stats(relative.toVector)),"clusters"->JsArray(clusters)),arrays.toMap)
-  def enrich(report: ClusterReport,model: TrainedModel): ClusterReport =
+  def enrich(report: ClusterReport,model: TrainedModel,includeDtw: Boolean=true,check: ()=>Unit=()=>(),onProgress: (Int,Long,Long)=>Unit=(_,_,_)=>()): ClusterReport =
     val rows=report.summary.field("clusters").values.map { row=>
       val k=row.field("cluster").int();val additions=mutable.Map.empty[String,JsValue]
       model.pca.get(k).foreach(c=>additions("pca_unexplained_pct")=num(math.rint((100-math.rint(c.model.varianceRatio().sum*10000)/100)*1000)/1000))
-      model.dtw.foreach { source=>
-        val paths=ModelIO.paths(source,k,Vector("offsets","d"))
-        val finalCosts=paths.finalCosts
-        if finalCosts.nonEmpty then additions("dtw_distance")=stats(finalCosts)
+      if includeDtw then model.dtw.foreach { source=>
+        val costs=ModelIO.finalCosts(source,k,check,(done,total)=>onProgress(k,done,total))
+        check()
+        if costs.nonEmpty then additions("dtw_distance")=stats(costs)
       }
       JsObject(row.asJsObject.fields++additions)
     }

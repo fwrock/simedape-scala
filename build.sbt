@@ -41,6 +41,9 @@ resolvers ++= Seq(
 lazy val root = (project in file("."))
   .settings(
     name := "simedape",
+    // Suites share the process-wide actor budget and native numerical settings.
+    // Concurrency is exercised explicitly inside the actor specs, not between suites.
+    Test / parallelExecution := false,
     idePackagePrefix := Some("org.interscity.htc"),
     assembly / assemblyJarName := "simedape.jar",
     assembly / mainClass := Some("org.interscity.htc.main"),

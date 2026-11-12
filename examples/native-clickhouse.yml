@@ -13,6 +13,8 @@ config:
   clickhouse:
     simulation_id: full-training-run
     table: vehicle_link_events
+    # Optional faster event transport; default is json.
+    # read_format: rowbinary
   clustering:
     n_clusters: 36
     max_iter: 8

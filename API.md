@@ -435,3 +435,168 @@ Com `timeWindowStart`/`timeWindowEnd`, apenas intervalos dentro da janela são i
 | 404 | Recurso não encontrado / resultado não disponível |
 | 409 | Conflito (pipeline já em execução) |
 | 503 | Gateway indisponível |
+
+## Scala run resource metrics
+
+`GET /api/runs/{run_id}/metrics` returns schema version 1 of `run_metrics.json`.
+Append `?download=1` for an attachment. Runs predating collection return 404.
+The same compact stage summaries are available in the normal run/progress
+responses at `stages[].metrics` (`progress.stages[]` on the full run response).
+
+The artifact contains `schema_version`, `scope: "jvm_process"`,
+`sample_interval_seconds`, `max_samples_per_stage`, `collection_errors`, and
+`stages`. Each stage has its status, timestamps, `elapsed_seconds`, input/execution
+`details`, `resources`, `current_phase`, `phases`, and recent `samples`.
+`resources.latest` contains CPU cores/percentages, heap/RSS/buffer bytes and JVM
+thread/processor counts. `resources.peaks` contains sampled memory/thread peaks;
+CPU seconds, mean/peak cores, GC totals and storage I/O deltas are separate fields.
+Unsupported readings are null. Phase objects include cumulative resource totals,
+`invocations`, last-invocation `details`, and a `work` object with `completed`,
+`total`, `unit`, `percent`, `rate_per_second` and `eta_seconds`. Unknown work
+percentages and ETAs are null; these are phase estimates rather than a run ETA.
+Process-wide readings include concurrent jobs. See README for units, attribution,
+bounded history and restart semantics.
+
+Stage resource metrics also contain `storage` (output path, filesystem/type,
+`usable_bytes`, `total_bytes`, read-only state, configured minimum and
+`below_minimum`). Full run responses can include `persistence_error` when their
+latest metadata is available only in memory because its durable write failed.
+
+
+### Native `warping_paths` stage options
+
+The Scala panel and `/api/runs` support these `stage_params.warping_paths` values:
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `algorithm` | `exact` | `exact` (10% band, psi=2) or approximate `fastdtw` |
+| `radius` | 1 | FastDTW refinement radius, 0–128; fixed endpoints and squared Euclidean costs |
+| `n_jobs` | 0 | 0 uses the shared worker budget; 1–256 requests an explicit concurrency |
+| `batch_size` | 16 | Series per dynamically scheduled batch, 1–4096 |
+
+These values may also be saved under config `warping_paths`; stage parameters
+override config values. Worker admission respects the JVM worker budget and
+`SIMEDAPE_DTW_MEMORY_MB` (default 25% maximum JVM heap). This estimates active DTW
+working memory; it is not a hard process memory limit. The model manifest retains
+algorithm settings under `meta.warping_paths` and `summary.dtw.settings`. Existing
+models without these fields continue to load. See `docs/ACTOR_EXECUTION.md`.
+
+
+### Training recovery (native Scala API)
+
+`POST /api/runs/{id}/resume-plan` accepts `{}` for automatic recovery. It returns
+`reused_steps`, `restored_steps`, `computed_steps`, `stages`, `warnings`, saved
+configuration and model summary. It does not start work.
+
+`POST /api/runs/{id}/resume` accepts the same options and returns HTTP 202 with
+`run_id`, a new sibling `output_dir`, and the freshly validated plan. Original
+outputs are preserved. Only terminal training runs are eligible. New run metadata
+includes `training: true`, `resume_of`, and `recovery`; they use ordinary job
+progress, logs, cancellation and model endpoints.
+
+```json
+{
+  "from_stage": "auto",
+  "checkpoint_data": true,
+  "warping_paths": {"algorithm": "fastdtw", "radius": 2, "n_jobs": 0, "batch_size": 16}
+}
+```
+
+Optional `methods` selects DTW/PCA targets; `pca_components`, `clustering` and
+`model_precision` invalidate only affected fits. `from_stage` can force a restart
+from `data_load`, `process_dataset`, `clustering`, `warping_paths`, `pca_train` or
+`model_export`. Baseline/source/window overrides are rejected. Loaded/normalized
+checkpoint persistence is opt-in for API clients via config `checkpoint_data`.
+See `docs/ACTOR_EXECUTION.md` for disk cost, integrity checks and cache lineage.
+
+### Native occupancy representation
+
+Native `/api` job configurations accept `intervals.observation_mode`: `events`
+(default) or `grouped`. Grouping is performed by Scala during data loading, before
+normalization/clustering. It reconstructs one final link occupancy per exact tick
+from all `enter`/`leave` changes, preserving vehicle membership. ClickHouse reads
+include history from zero to establish the initial state; links must start empty
+and the selected table must contain the complete flow history. CSV input requires
+an additional `event_type` column for grouped mode. Both ClickHouse wire formats
+are supported. Invalid histories fail rather than selecting an arbitrary last row.
+
+Grouped windows use `[start_time,end_time)` and do not insert quiet timestamps.
+With integer-second ticks, `interval_size=3600` has at most 3600 observations.
+To produce exactly 3600 physical-time bins, additionally use `sample_period=1`;
+these values are time-weighted occupancy means. Changing observation mode requires
+new training; resume retains the saved mode and estimation rejects a mismatch.
+The historical `/api/v1` actor pipeline is not changed by this native option.
+
+Native recovery previews additionally return `saved_dtw_directory` when complete
+standalone DTW cluster archives are recovered. `warping_paths` appears in
+`reused_steps`; the separate `dtw_diagnostics` stage finalizes report statistics
+without calculating paths. This also supports archives from older runs interrupted
+before their combined model checkpoint. Keep the source snapshot until the resumed
+export completes. Auto PCA recovery restores compatible per-cluster checkpoints;
+explicit restart from PCA or earlier deliberately recomputes those fits.
+
+### Native PCA selection
+
+`config.pca_training` and the `pca_train` stage accept either
+`{"n_components":5}` or
+`{"selection_mode":"variance","variance_threshold":0.95}`. Percentages in the
+panel are converted to native fractions; the supported target interval is `(0,1]`.
+Selection is performed separately within each cluster. Fixed count is the default.
+Stage-specific fit parameters override root configuration. Invalid targets/counts
+fail before source ingestion for a native training run.
+
+Model summaries expose `pca.per_cluster` with actual component count, retained
+variance percentage and target achievement; constant clusters have null variance
+and target achievement. `pca.n_components` is the maximum rank across clusters.
+An older model with unknown selection provenance has null `pca.selection`.
+
+Resume-plan/resume accepts an optional `pca_training` policy object. A changed
+policy recalculates PCA without invalidating saved DTW. The legacy `pca_components`
+option remains supported; do not send it together with `pca_training`.
+
+### Selection from a trained snapshot
+
+With `input_dir` pointing to a trained snapshot, selection uses the portable
+model's saved series labels, vehicle memberships and cluster assignments together.
+Most strategies need only the `selection` stage: they do not query ClickHouse,
+normalize the baseline or write processed-data checkpoints. Older requests with
+`data_load → process_dataset → selection` also skip these unnecessary operations.
+
+`centroid_nearest` additionally needs normalized values. Use
+`data_load → process_dataset → selection`; these stages restore compatible saved
+raw/normalized inputs when available. Otherwise they load the baseline, reject
+changed series identities before normalization, resample to the model's length,
+and validate normalization against the model. Selection never recalculates DTW
+or PCA and writes its manifest into its own output directory.
+
+### Parallel saved-model selections
+
+`GET /api/jobs/scheduling` returns `job_parallelism`, `selection_parallelism`,
+`selection_max_parallelism` and `exclusive_selection_lane`. Change the live,
+service-wide selection limit with:
+
+```json
+{ "selection_parallelism": 3 }
+```
+
+Send this object with `PUT /api/jobs/scheduling`. Only integer limits from 1 to
+`selection_max_parallelism` are accepted. The setting is persisted alongside job
+metadata and restored after a service restart. The initial limit comes from
+`SIMEDAPE_SELECTION_WORKERS` (default 1); the cap is the shared native worker
+budget (`SIMEDAPE_WORKERS`). Lowering a live limit lets active jobs finish and
+reduces subsequent admission; it does not cancel work.
+
+Only saved-model membership selection requests qualify: a selected `input_dir`,
+`selection` with optional legacy loading/preparation stages, and no centroid-nearest
+strategy or training recovery. These jobs carry `meta.execution.job_class =
+"selection"`. Other jobs use the existing `SIMEDAPE_JOB_WORKERS` limit and the
+`general` class. The two classes do not execute simultaneously. Admission remains
+FIFO, so a queued general job waits for active selections to drain and prevents
+later selections from continually overtaking it. Distinct output directories are
+still required for overlapping jobs.
+
+Concurrent selections load their own model and working structures. Increasing
+this limit uses more heap; it is an explicit concurrency bound, not a guarantee
+based on measured free memory. HTC simulation runs are separate and remain serial
+under their own controller. The panel can submit additional native membership
+selections while jobs are active; the scheduler queues them when slots are full.

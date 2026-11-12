@@ -21,11 +21,19 @@
   },
   {
     "name": "warping_paths",
-    "description": "Calcula os DTW warping paths entre o centróide de cada cluster e todas",
+    "description": "Calcula e salva caminhos DTW exatos ou FastDTW aproximados em lotes dinâmicos.",
     "parameters": [
       "n_jobs",
+      "algorithm",
+      "radius",
+      "batch_size",
       "load_from_disk"
     ]
+  },
+  {
+    "name": "dtw_diagnostics",
+    "description": "Finaliza diagnósticos a partir dos caminhos DTW já salvos, sem recalcular caminhos.",
+    "parameters": []
   },
   {
     "name": "scenario_metrics",
@@ -61,7 +69,9 @@
     "parameters": [
       "n_components",
       "models_file",
-      "load_from_disk"
+      "load_from_disk",
+      "selection_mode",
+      "variance_threshold"
     ]
   },
   {

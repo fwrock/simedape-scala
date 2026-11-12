@@ -17,7 +17,11 @@ class TrainingParitySpec extends AnyFlatSpec with Matchers:
     val rows=source.field("raw").values.zip(source.field("labels").names).map((r,l)=>Series(l.takeWhile(_!='-'),0,3600,r.values.map(_.number()).toArray,Vector.empty))
     val data=Sources.prepare(Dataset(rows,Map.empty,Map.empty,"fixture"),12)
     val cfg=RunConfig(obj("clustering"->obj("n_clusters"->JsNumber(2),"max_iter"->JsNumber(8),"random_state"->JsNumber(10))))
-    val model=Training.cluster(data,cfg)
+    val messages=scala.collection.mutable.ArrayBuffer.empty[String]
+    val model=Training.cluster(data,cfg,message=>{messages+=message;()})
+    messages.exists(_.contains("Iteration 1/8 started")) shouldBe true
+    messages.exists(_.contains("Building clustering diagnostics")) shouldBe true
+    messages.last should include("Clustering completed:")
     close(ints(model.clusters.labels.toVector),expected.field("clusters"),"clusters")
     close(JsArray(model.clusters.centroids.toVector.map(v=>arr(v.toVector))),expected.field("centroids"),"centroids")
     val pca=Training.pca(model,data,2)
@@ -35,7 +39,12 @@ class TrainingParitySpec extends AnyFlatSpec with Matchers:
   it should "retain occupied clusters when fewer distinct shapes exist than requested" in {
     val rows=Vector.tabulate(4)(i=>Series(i.toString,0,60,Array(1.0,2,3,2,1),Vector.empty))
     val data=Sources.prepare(Dataset(rows,Map.empty,Map.empty,"degenerate"),5)
-    val m=Training.cluster(data,RunConfig(obj("clustering"->obj("n_clusters"->JsNumber(3)))))
+    val logs=scala.collection.mutable.ArrayBuffer.empty[String]
+    val m=Training.cluster(data,RunConfig(obj("clustering"->obj("n_clusters"->JsNumber(3)))),message=>{logs+=message;()})
     m.clusters.labels.distinct.length shouldBe m.clusters.count
     m.clusters.count shouldBe 1
+    m.config.field("clustering_fit").field("complete_fit").bool() shouldBe false
+    m.config.field("clustering_fit").field("inertia") shouldBe JsNull
+    logs.last should include("inertia=unavailable")
+    logs.last should not include "Infinity"
   }

@@ -11,7 +11,7 @@ object Configuration:
     def merge(defaults: JsObject,key: String): JsObject = JsObject(defaults.fields++value.field(key,empty).asJsObject.fields)
     val ch=obj("host"->JsString(sys.env.getOrElse("HTC_CLICKHOUSE_HOST","localhost")),"port"->JsNumber(sys.env.getOrElse("HTC_CLICKHOUSE_PORT","8123").toInt),
       "database"->JsString(sys.env.getOrElse("HTC_CLICKHOUSE_DATABASE","htc")),"user"->JsString(sys.env.getOrElse("HTC_CLICKHOUSE_USER","default")),"password"->JsString(sys.env.getOrElse("HTC_CLICKHOUSE_PASSWORD","")),
-      "table"->JsString("vehicle_link_events"),"simulation_id"->JsString(""),"secure"->JsBoolean(false))
+      "table"->JsString("vehicle_link_events"),"simulation_id"->JsString(""),"secure"->JsBoolean(false),"read_format"->JsString("json"))
     val defaults=obj("scenario_name"->JsString(name),"scenario_dir"->JsString(""),"street_info_file"->JsString(""),"csv_sep"->JsString(";"),"compact_model"->JsBoolean(true),"model_precision"->JsString("float64"),
       "output_dir"->JsString(s"output/$name/"),"input_dir"->JsString(""),"transport_modes"->strings(Vector("car")),"data_source"->JsString("csv"))
     val result=JsObject(defaults.fields++value.fields++Map(
@@ -35,9 +35,9 @@ object Configuration:
     val p=new java.util.Properties();Using.resource(Files.newInputStream(file))(p.load)
     def get(key: String,default: String=""): JsValue = JsString(p.getProperty(key,default))
     def number(key: String,default: Int): JsValue = JsNumber(p.getProperty(key,default.toString).toLong)
-    obj("config"->obj("scenario_name"->get("scenario.name","default"),"scenario_dir"->get("scenario.single.dir.files"),"street_info_file"->get("scenario.single.dir.street.info"),"input_dir"->get("scneario.input.dir"),"csv_sep"->get("csv.sep",";"),
+    obj("config"->obj("scenario_name"->get("scenario.name","default"),"scenario_dir"->get("scenario.single.dir.files"),"street_info_file"->get("scenario.single.dir.street.info"),"street_info_source"->get("street.info.source","csv"),"input_dir"->get("scneario.input.dir"),"csv_sep"->get("csv.sep",";"),
       "data_source"->get("data.source","csv"),"transport_modes"->strings(p.getProperty("transport.modes","car").split(',').map(_.trim).filter(_.nonEmpty).toVector),
-      "intervals"->obj("start_time"->number("intervals.start_time",0),"end_time"->number("intervals.end_time",86400),"interval_size"->number("intervals.interval_size",3600),"sample_period"->number("intervals.sample_period",0)),
+      "intervals"->obj("start_time"->number("intervals.start_time",0),"end_time"->number("intervals.end_time",86400),"interval_size"->number("intervals.interval_size",3600),"sample_period"->number("intervals.sample_period",0),"observation_mode"->get("intervals.observation_mode","events")),
       "clustering"->obj("n_clusters"->number("clustering.n_clusters",36),"random_state"->number("clustering.random_state",10),"max_iter"->number("clustering.max_iter",8),"clustering_size"->number("clustering.clustering_size",0),"output_file"->get("clustering.output.save.file","clustering"),"verbose"->JsBoolean(p.getProperty("clustering.verbose","True")=="True")),
       "clickhouse"->JsObject(p.stringPropertyNames().asScala.filter(_.startsWith("clickhouse.")).map(k=>k.stripPrefix("clickhouse.")->(if k=="clickhouse.secure" then JsBoolean(p.getProperty(k)=="True") else if k=="clickhouse.port" then number(k,8123) else get(k))).toMap)))
   def run(file: Path,stageNames: Vector[String]=Vector.empty): JsObject =

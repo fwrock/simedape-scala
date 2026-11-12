@@ -18,15 +18,19 @@ object Selection:
   val spStrategies=Set("simulation_points","simulation_points_weighted","topology_balanced","topology_weighted")
   val clusterStrategies=Set("cluster_uniform","cluster_weighted","simulation_points_weighted","greedy_coverage_balanced","centroid_nearest","topology_balanced","topology_weighted")
   def universe(vehicles: Vector[Vector[String]],labels: Vector[String],clusters: Vector[Int],mapping: Option[Map[String,String]]=None,kind: String="vehicle"): Universe =
-    require(vehicles.size==labels.size && clusters.size==labels.size,"Series, membership and clusters must align")
+    require(vehicles.size==labels.size && clusters.size==labels.size,s"Series, membership and clusters must align (series=${labels.size}, memberships=${vehicles.size}, assignments=${clusters.size})")
     val owners=mutable.Map.empty[String,mutable.Set[String]];val unmapped=mutable.Set.empty[String]
     val series=vehicles.map(_.map { v =>
       val unit=mapping.flatMap(_.get(v)).getOrElse { if mapping.nonEmpty then unmapped+=v;v }
       owners.getOrElseUpdate(unit,mutable.Set.empty)+=v;unit
     }.toSet)
-    val primary=owners.keysIterator.map { u =>
-      val counts=series.indices.filter(series(_).contains(u)).groupMapReduce(clusters(_))(_=>1)(_+_)
-      u->counts.keys.minBy(c=>(-counts(c),c))
+    val memberships=mutable.Map.empty[String,mutable.Map[Int,Int]]
+    series.indices.foreach { i=>series(i).foreach { unit=>
+      val counts=memberships.getOrElseUpdate(unit,mutable.Map.empty)
+      val cluster=clusters(i);counts(cluster)=counts.getOrElse(cluster,0)+1
+    } }
+    val primary=memberships.iterator.map { (unit,counts)=>
+      unit->counts.keysIterator.minBy(c=>(-counts(c),c))
     }.toMap
     Universe(owners.keys.toVector.sorted,owners.toMap.view.mapValues(_.toVector.sorted).toMap,series,labels,clusters,primary,clusters.groupMapReduce(identity)(_=>1)(_+_),unmapped.size,kind)
 

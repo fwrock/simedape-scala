@@ -3,43 +3,77 @@ package org.interscity.htc.parity
 import spray.json.*
 import Json.*
 import java.nio.file.{Files,Path}
-import java.util.concurrent.{Executors,Callable,ExecutionException}
+import java.util.concurrent.CancellationException
 import scala.collection.mutable
-import scala.util.{Using,control}
+import scala.util.{Using,control,Try,Success,Failure}
 import scala.jdk.CollectionConverters.*
 
 final case class StageRequest(name: String,params: JsObject=Json.empty)
 
 /** Native pipeline state. Large series stay in primitive buffers; variant outputs are streamed to disk. */
 final class Pipeline(val config: RunConfig,val output: Path,val input: Option[Path]=None,
-  log: String=>Unit=_=>(),check: ()=>Unit=()=>()):
+  log: String=>Unit=_=>(),check: ()=>Unit=()=>(),recovery: Option[TrainingRecovery]=None):
   Files.createDirectories(output)
+  @volatile private var telemetry: Option[RunTelemetry]=None
+  private def report(update: PhaseProgress): Unit = telemetry.foreach(_.phase(update))
+  private def describe(fields: (String,JsValue)*): Unit = telemetry.foreach(_.details(obj(fields*)))
+  private val checkpoints=new ProcessedCheckpoints(output)
+  private var trainingRun=false
+  private var saveProcessed=false
+  private var snapshotSelection=false
+  private var selectionNeedsValues=false
+  private def cachedProgress(phase: String)(done: Int,total: Int): Unit = report(PhaseProgress(phase,Some(done.toLong),Some(total.toLong),"series"))
   private var dataset: Option[Dataset]=None
   private var prepared: Option[Prepared]=None
   private var trained: Option[TrainedModel]=None
   private var experiment: Option[JsObject]=None
   private val estimates=mutable.LinkedHashMap.empty[String,Path]
+  private val clickhouseReads=mutable.ArrayBuffer.empty[JsValue]
   private def path(name: String): Path = Json.safe(output,if name.endsWith(".json") then name else name+".json")
   private def save(name: String,value: JsValue): Unit = Json.write(path(name),value)
   private def read(name: String): JsValue = Selection.read(path(name))
-  private def getData: Dataset = dataset.getOrElse { check();val data=Sources.load(config,progress=message=>{check();log(message)});dataset=Some(data);data }
+  private def loadData(location: String=""): Dataset =
+    check()
+    Sources.load(config,location,progress=message=>{check();log(message)},onRead=stats=>{
+      describe("clickhouse_read"->stats.json)
+      clickhouseReads+=stats.json;save("clickhouse_reads",JsArray(clickhouseReads.toVector))
+    },check=check,onPhase=report)
+  private def prepareData(data: Dataset,size: Int,interpolation: String="tslearn"): Prepared =
+    Sources.prepare(data,size,interpolation,check=check,progress=log,onPhase=report)
+  private def getData: Dataset = dataset.getOrElse {val data=loadData();dataset=Some(data);data}
   private def getPrepared: Prepared = prepared.getOrElse {
-    val data=getData;val p=Sources.prepare(data,trained.map(_.length).getOrElse(data.maxSize));prepared=Some(p);p
+    val data=getData;val p=prepareData(data,trained.map(_.length).getOrElse(data.maxSize));prepared=Some(p);p
   }
   def model: TrainedModel = trained.getOrElse {
     val base=input.getOrElse(output)
-    val file=if Files.isRegularFile(base) then base else
+    val ref=if Files.isDirectory(base) then new ProcessedCheckpoints(base).modelReference else None
+    val file=if Files.isRegularFile(base) then base else if ref.nonEmpty then Path.of(ref.get.field("path").text()) else
       Using.resource(Files.list(base))(_.iterator().asScala.filter(_.toString.endsWith(".simedape")).toVector.sortBy(p=>(if p.getFileName.toString=="model.simedape" then 0 else 1,p.toString)).headOption.getOrElse(throw IllegalArgumentException(s"No portable model in $base")))
-    val m=ModelIO.read(file,Sources.roads(config.streetInfo,config.separator));trained=Some(m);m
+    val loaded=ModelIO.read(file)
+    require(loaded.config.field("intervals").field("observation_mode").text("events")==config.window.observationMode,
+      "Occupancy observation mode differs from the trained model; select the saved mode or train a new model")
+    val saved=if loaded.roads.nonEmpty || snapshotSelection then loaded else loaded.copy(roads=Sources.roads(config))
+    val m=recovery.filter(_.reuseModel).fold(saved) { r=>saved.copy(dtw=if r.keepDtw then r.dtwSource.orElse(saved.dtw) else None,pca=if r.keepPca then saved.pca else Map.empty) }
+    recovery.flatMap(_.dtwSource).foreach { folder=>
+      log(s"Loading completed DTW archives from $folder; path calculation is skipped")
+      DtwArtifacts.verify(folder,m,config.precision,check)
+    }
+    trained=Some(m);m
   }
-  private def checkpoint(): Unit = ModelIO.write(output.resolve("model.simedape"),model)
+  private def checkpoint(): Unit =
+    report(PhaseProgress("model_checkpoint",details=obj("format"->JsString("simedape")),restart=true))
+    describe("storage"->Storage.preflight(output))
+    log(s"Writing model checkpoint: ${output.resolve("model.simedape").toAbsolutePath}")
+    ModelIO.write(output.resolve("model.simedape"),model)
+    if trainingRun then checkpoints.recordModel(model)
+    describe("model_bytes"->JsNumber(Files.size(output.resolve("model.simedape"))))
   private def clusteringJson(m: TrainedModel): JsObject = obj("number_of_clusters"->JsNumber(m.clusters.count),"clusters"->ints(m.clusters.labels.toVector),
     "centroids"->JsObject(m.clusters.centroids.indices.map(k=>k.toString->arr(m.clusters.centroids(k).toVector)).toMap),
     "mean"->JsArray(m.means.toVector.map(n=>JsArray(JsArray(num(n))))),"standard_deviation"->JsArray(m.stds.toVector.map(n=>JsArray(JsArray(num(n))))),
     "time_series_by_cluster"->JsObject((0 until m.clusters.count).map(k=>k.toString->JsNumber(m.clusters.members(k).length)).toMap))
 
   /** Load the partial only once; one preparation per interpolation/size group, bounded active variants. */
-  def variants(keys: Vector[String],location: String,percentage: Double,prefix: String,workers: Int=1)(result: (Variant,Path)=>Unit=(_,_)=>()): JsObject =
+  def variants(keys: Vector[String],location: String,percentage: Double,prefix: String,workers: Int=ActorRuntime.workers("SIMEDAPE_ESTIMATION_WORKERS"))(result: (Variant,Path)=>Unit=(_,_)=>()): JsObject =
     require(workers>=1 && workers<=256,"workers must be in [1,256]")
     val m=model;val statuses=mutable.LinkedHashMap.empty[String,JsValue]
     val entries: Vector[Variant]=keys.distinct.flatMap { key=>
@@ -50,7 +84,7 @@ final class Pipeline(val config: RunConfig,val output: Path,val input: Option[Pa
     }
     val needsPartial=entries.exists(v=>v.family!="pca_delta" || v.method!="base")
     val empty=Dataset(Vector.empty,m.roads,Map.empty,"")
-    val loaded: Either[Throwable,Dataset]=try Right(if !needsPartial then empty else if location.isEmpty || Set("training","100%")(location.trim.toLowerCase) then getData else Sources.load(config,location,log))
+    val loaded: Either[Throwable,Dataset]=try Right(if !needsPartial then empty else if location.isEmpty || Set("training","100%")(location.trim.toLowerCase) then getData else loadData(location))
       catch case control.NonFatal(e)=>{check();Left(e)}
     val partial=loaded.getOrElse(empty)
     val runnable=entries.filter { v=>
@@ -59,43 +93,48 @@ final class Pipeline(val config: RunConfig,val output: Path,val input: Option[Pa
       else true
     }
     val groups=runnable.groupBy(v=>if v.family=="pca_delta" && v.method=="base" then (0,"linear") else Estimator.preparationKey(v,m,partial)).toVector.sortBy(_._1)
-    val pool=Executors.newFixedThreadPool(workers)
-    try
+    ActorRuntime.scoped { _=>
       groups.foreach { (key,group)=>
         try
           check()
-          val prep=if key._1==0 then Prepared(partial,Array.empty,Array.empty,Array.empty) else Sources.prepare(partial,key._1,key._2)
+          val prep=if key._1==0 then Prepared(partial,Array.empty,Array.empty,Array.empty) else prepareData(partial,key._1,key._2)
           val dtw=group.filter(_.family=="dtw")
           val work=(if dtw.nonEmpty then Vector(dtw) else Vector.empty)++group.filter(_.family!="dtw").map(Vector(_))
           // DTW methods share decompression and translation; other variants share immutable preparation buffers.
-          work.grouped(workers).foreach { batch=>
-            val jobs=batch.map { vs=>vs->pool.submit(new Callable[JsObject]:
-              def call(): JsObject =
-                check();val started=System.nanoTime()
-                val sinks=vs.map(v=>v.key->new MetricSink(path(s"${prefix}_${v.key}"),m.roads)).toMap
-                try
-                  val missing=if vs.head.family=="dtw" then Estimator.dtwBatch(m,prep,vs,percentage)((v,label,values)=>{check();sinks(v.key).append(label,values)})
-                  else Estimator.estimate(m,prep,vs.head,percentage)((label,values)=>{check();sinks(vs.head.key).append(label,values)})
-                  vs.foreach(v=>sinks(v.key).finish(missing,v.family=="dtw"))
-                finally sinks.values.foreach(_.close())
-                obj("ok"->JsBoolean(true),"seconds"->num(math.rint((System.nanoTime()-started)/1e7)/100))
-            ) }
-            jobs.foreach { (vs,future)=>
-              try
-                val status=future.get()
-                vs.foreach { v=>
+          val outcomes=new Array[Try[JsObject]](work.size)
+          StageActors.run(work.size,workers,check,index=>{
+            check()
+            outcomes(index) match
+              case Success(status)=>
+                work(index).foreach { v=>
                   statuses(v.key)=status;val file=path(s"${prefix}_${v.key}");estimates(v.key)=file;result(v,file);log(s"${v.key}: completed")
                 }
-              catch case e: ExecutionException=>
-                check();vs.foreach { v=>statuses(v.key)=obj("ok"->JsBoolean(false),"error"->JsString(Option(e.getCause).getOrElse(e).toString));log(s"${v.key}: ${e.getCause}") }
+              case Failure(error)=>
+                work(index).foreach { v=>statuses(v.key)=obj("ok"->JsBoolean(false),"error"->JsString(error.toString));log(s"${v.key}: $error") }
+          }) { (index,guard)=>
+            val vs=work(index)
+            val outcome=Try {
+              guard();val started=System.nanoTime()
+              val sinks=mutable.LinkedHashMap.empty[String,MetricSink]
+              try
+                vs.foreach(v=>sinks(v.key)=new MetricSink(path(s"${prefix}_${v.key}"),m.roads))
+                val missing=if vs.head.family=="dtw" then Estimator.dtwBatch(m,prep,vs,percentage,guard)((v,label,values)=>{guard();sinks(v.key).append(label,values)})
+                else Estimator.estimate(m,prep,vs.head,percentage,guard)((label,values)=>{guard();sinks(vs.head.key).append(label,values)})
+                vs.foreach { v=>guard();sinks(v.key).finish(missing,v.family=="dtw") }
+              finally sinks.values.foreach(_.close())
+              obj("ok"->JsBoolean(true),"seconds"->num(math.rint((System.nanoTime()-started)/1e7)/100))
             }
+            outcome match
+              case Failure(error: CancellationException)=>throw error
+              case _=>outcomes(index)=outcome
           }
-        catch case control.NonFatal(e)=>
-          check()
-          group.foreach { v=>statuses(v.key)=obj("ok"->JsBoolean(false),"error"->JsString(e.toString));log(s"${v.key}: $e") }
-
+        catch
+          case error: CancellationException=>throw error
+          case control.NonFatal(e)=>
+            check()
+            group.foreach { v=>statuses(v.key)=obj("ok"->JsBoolean(false),"error"->JsString(e.toString));log(s"${v.key}: $e") }
       }
-    finally pool.shutdownNow()
+    }
     val status=JsObject(statuses.toMap);save("variants_status",status)
     require(statuses.isEmpty || statuses.values.exists(_.field("ok").bool()),"No estimation variant completed; see variants_status.json")
     status
@@ -106,12 +145,67 @@ final class Pipeline(val config: RunConfig,val output: Path,val input: Option[Pa
     def names(key: String,default: Vector[String]): Vector[String] = p.field(key,strings(default)).names
     def dest(default: String): String = text("output_file",default)
     request.name match
-      case "data_load"=>dataset=Some(Sources.load(config,progress=message=>{check();log(message)}));prepared=None;log(s"Loaded ${getData.series.size} series")
-      case "process_dataset"=>prepared=Some(Sources.prepare(getData,trained.map(_.length).getOrElse(getData.maxSize)));log(s"Prepared ${getPrepared.normalized.length} series")
+      case "data_load" if snapshotSelection && !selectionNeedsValues=>
+        val m=model
+        log(s"Using ${m.labels.size} saved model memberships; source ingestion is skipped for selection")
+      case "process_dataset" if snapshotSelection && !selectionNeedsValues=>
+        log("Selection uses saved model identities and memberships; normalization is skipped")
+      case "data_load"=>
+        dataset=Some(if recovery.exists(_.reuseDataset) then
+          log("Restoring saved loaded-data checkpoint; source ingestion is skipped")
+          checkpoints.loadDataset(checkpoints.dataset(config).getOrElse(throw IllegalArgumentException("Loaded-data checkpoint is no longer available")),check,cachedProgress("restore_dataset"))
+        else if snapshotSelection then
+          val m=model
+          val cached=input.filter(Files.isDirectory(_)).map(new ProcessedCheckpoints(_))
+          cached.flatMap(c=>c.dataset(RunConfig(m.config)).map(ref=>c.loadDataset(ref,check,cachedProgress("restore_dataset")))).getOrElse(loadData())
+        else loadData())
+        prepared=None
+        if snapshotSelection then
+          require(getData.series.map(_.label)==model.labels,
+            "Selection baseline differs from the trained model; use its saved data checkpoint or restore the original baseline")
+        if saveProcessed && !recovery.exists(_.reuseDataset) then
+          log("Saving loaded-data checkpoint for recovery")
+          checkpoints.saveDataset(getData,config,check,cachedProgress("save_dataset"))
+        recovery.filter(r=>r.reuseModel && !r.reuseDataset).foreach { r=>
+          val expected=r.modelReference.map(_.field("dataset_sha256")).getOrElse(JsNull)
+          if expected!=JsNull then
+            log("Verifying reloaded baseline against the saved clustering checkpoint")
+            val actual=checkpoints.dataset(config).map(_.field("sha256").text()).getOrElse(checkpoints.datasetDigest(getData,check,cachedProgress("verify_dataset")))
+            require(actual==expected.text(),"Baseline data changed since the model checkpoint; restart from clustering")
+        }
+        describe("n_series"->JsNumber(getData.series.size),"max_size"->JsNumber(getData.maxSize),"road_count"->JsNumber(getData.roads.size),
+          "raw_value_bytes"->JsNumber(getData.series.iterator.map(_.values.length.toLong*8).sum))
+        log(s"Loaded ${getData.series.size} series; max_size=${getData.maxSize}")
+      case "process_dataset"=>
+        if recovery.exists(_.reuseModel) || snapshotSelection then model
+        prepared=Some(if recovery.exists(_.reusePrepared) then
+          log("Restoring saved normalized-data checkpoint; preprocessing is skipped")
+          checkpoints.loadPrepared(checkpoints.prepared(config).getOrElse(throw IllegalArgumentException("Normalized-data checkpoint is no longer available")),getData,check,cachedProgress("restore_prepared"))
+        else if snapshotSelection then
+          val cached=input.filter(Files.isDirectory(_)).map(new ProcessedCheckpoints(_))
+          cached.flatMap(c=>c.prepared(RunConfig(model.config)).map(ref=>c.loadPrepared(ref,getData,check,cachedProgress("restore_prepared")))).getOrElse(prepareData(getData,model.length))
+        else prepareData(getData,trained.map(_.length).getOrElse(getData.maxSize)))
+        if recovery.exists(_.reuseModel) || snapshotSelection then
+          require(getPrepared.dataset.series.map(_.label)==model.labels && getPrepared.normalized.forall(_.length==model.length),"Baseline series differ from the model checkpoint; restart from clustering")
+          require(getPrepared.means.sameElements(model.means) && getPrepared.stds.sameElements(model.stds),"Baseline normalization differs from the model checkpoint; restart from clustering")
+        if saveProcessed && !recovery.exists(_.reusePrepared) then
+          log("Saving normalized-data checkpoint for recovery")
+          checkpoints.savePrepared(getPrepared,config,check,cachedProgress("save_prepared"))
+        describe("n_series"->JsNumber(getPrepared.normalized.length),"series_length"->JsNumber(getPrepared.normalized(0).length),
+          "normalized_value_bytes"->JsNumber(getPrepared.normalized.length.toLong*getPrepared.normalized(0).length*8))
+        log(s"Prepared ${getPrepared.normalized.length} series; samples_per_series=${getPrepared.normalized(0).length}")
       case "clustering"=>
-        trained=Some(Training.cluster(getPrepared,config,log));checkpoint()
-        save(config.clustering.field("output_file",JsString("clustering")).text(),clusteringJson(model));save("time_series_labels",strings(model.labels))
-        if !config.json.field("compact_model").bool(true) then
+        describe("n_series"->JsNumber(getPrepared.normalized.length),"series_length"->JsNumber(getPrepared.normalized(0).length),
+          "clustering_length"->JsNumber(if config.clusteringSize>0 then math.min(config.clusteringSize,getPrepared.normalized(0).length) else getPrepared.normalized(0).length),
+          "requested_clusters"->JsNumber(config.clusters),"max_iterations"->JsNumber(config.iterations),"workers"->JsNumber(1))
+        trained=Some(Training.cluster(getPrepared,config,log,check,onPhase=report))
+        describe("occupied_clusters"->JsNumber(model.clusters.count))
+        checkpoint()
+        if config.json.field("compact_model").bool(true) then
+          log("Compact model checkpoint saved; duplicate clustering arrays and labels are not exported as JSON")
+        else
+          report(PhaseProgress("legacy_json_export"))
+          save(config.clustering.field("output_file",JsString("clustering")).text(),clusteringJson(model));save("time_series_labels",strings(model.labels))
           save("street_series_vehicles",JsArray(model.vehicles.map(strings)))
           for k<-0 until model.clusters.count do
             Using.resource(Files.newBufferedWriter(path(s"dataset_cluster_$k"))) { writer=>
@@ -125,37 +219,63 @@ final class Pipeline(val config: RunConfig,val output: Path,val input: Option[Pa
             }
       case "simulation_points"=>
         val m=model;val points=m.clusters.simulationPoints.toVector
+        report(PhaseProgress("export_representatives",Some(0),Some(points.size.toLong),"clusters"))
+        describe("representatives"->JsNumber(points.size))
         save("simulation_points_indexs",ints(points));save("simulation_points_labels",strings(points.map(m.labels)))
-        save("time_series_labels_indexs",ints(m.labels.indices))
         if !config.json.field("compact_model").bool(true) then
+          save("time_series_labels_indexs",ints(m.labels.indices))
           save("simulation_points_vehicles",m.simulationPointVehicles)
           save("clustering_vehicles",JsObject((0 until m.clusters.count).map(k=>k.toString->strings(m.clusters.members(k).flatMap(m.vehicles).distinct.sorted.toVector)).toMap))
+        report(PhaseProgress("export_representatives",Some(points.size.toLong),Some(points.size.toLong),"clusters"))
       case "warping_paths"=>
         if p.field("load_from_disk").bool() then require(model.dtw.nonEmpty,"No trained DTW paths")
         else
-          trained=Some(Training.warping(model,getPrepared,output.resolve("warping_paths"),p.field("n_jobs").int(1),config.precision,log,check));checkpoint()
+          val settings=JsObject(config.json.field("warping_paths",empty).asJsObject.fields++p.fields)
+          val requested=settings.field("n_jobs").int(0)
+          val workers=if requested==0 then ActorRuntime.defaultBudget else requested
+          trained=Some(Training.warping(model,getPrepared,output.resolve("warping_paths"),workers,config.precision,log,check,onPhase=report,
+            algorithm=settings.field("algorithm").text("exact"),radius=settings.field("radius").int(1),batchSize=settings.field("batch_size").int(16)));checkpoint()
           if !config.json.field("compact_model").bool(true) then
             for k<-0 until model.clusters.count do
-              val paths=ModelIO.paths(model.dtw.get,k)
-              Using.resource(Files.newBufferedWriter(output.resolve("warping_paths").resolve(s"cluster_$k.json"))) { writer=>
-                writer.write('{')
-                for i<-0 until paths.size do
-                  if i>0 then writer.write(',')
-                  writer.write(JsString(i.toString).compactPrint+":")
-                  writer.write(JsArray(paths.path(i).toVector.map(s=>JsArray(JsNumber(s.i),JsNumber(s.j),num(s.cost),JsNumber(if s.descending then 1 else 0)))).compactPrint)
-                writer.write('}')
+              Using.resource(ModelIO.paths(model.dtw.get,k)) { paths=>
+                Using.resource(Files.newBufferedWriter(output.resolve("warping_paths").resolve(s"cluster_$k.json"))) { writer=>
+                  writer.write('{')
+                  for i<-0 until paths.size do
+                    if i>0 then writer.write(',')
+                    writer.write(JsString(i.toString).compactPrint+":")
+                    writer.write(JsArray(paths.path(i).toVector.map(s=>JsArray(JsNumber(s.i),JsNumber(s.j),num(s.cost),JsNumber(if s.descending then 1 else 0)))).compactPrint)
+                  writer.write('}')
+                }
               }
+      case "dtw_diagnostics"=>
+        require(model.dtw.nonEmpty,"No saved DTW archives")
+        trained=Some(Training.diagnostics(model,log,check,report))
+        checkpoint()
       case "pca_train"=>
         if p.field("load_from_disk").bool() then
           val file=input.filter(Files.isDirectory(_)).getOrElse(output).resolve(text("models_file","pca_models")+".simedape")
           if Files.isRegularFile(file) then trained=Some(ModelIO.read(file))
           require(model.pca.nonEmpty,"No trained PCA models")
         else
-          trained=Some(Training.pca(model,getPrepared,p.field("n_components").int(5),log));checkpoint()
+          val selection=PcaSelection.stage(config,p)
+          val components=selection.components
+          val original=model;val signature=DtwArtifacts.signature(original)
+          val folder=output.resolve(".checkpoints/pca")
+          val source=recovery.map(_.source.resolve(".checkpoints/pca")).getOrElse(folder)
+          val forced=recovery.exists(r=>Set("data_load","process_dataset","clustering","warping_paths","pca_train")(r.from))
+          val recovered=if forced then Map.empty[Int,PCACluster] else PcaArtifacts.load(source,original,components,signature,check,Some(selection))
+          trained=Some(Training.pca(original,getPrepared,components,log,check=check,onPhase=report,recovered=recovered,onCluster=(k,fitted)=>{
+            log(s"Saving PCA cluster ${k+1}/${original.clusters.count} checkpoint")
+            PcaArtifacts.save(folder,original,components,k,fitted,signature,check,Some(selection))
+          },varianceTarget=selection.target));checkpoint()
           ModelIO.write(Json.safe(output,text("models_file","pca_models")+".simedape"),model)
       case "model_export"=>
+        report(PhaseProgress("write_model",details=obj("format"->JsString("simedape"))))
         val destination=Json.safe(output,dest("model.simedape"))
         ModelIO.write(destination,model,p.field("include_vehicles").bool(true))
+        if trainingRun && destination==output.resolve("model.simedape") then checkpoints.recordModel(model)
+        describe("model_bytes"->JsNumber(Files.size(destination)))
+        report(PhaseProgress("cleanup_parts"))
         if !p.field("keep_parts").bool() then
           model.dtw.filter(Files.isDirectory(_)).filter(_.toAbsolutePath.normalize()==output.resolve("warping_paths").toAbsolutePath.normalize()).foreach { folder=>
             Using.resource(Files.list(folder))(_.iterator().asScala.filter(_.getFileName.toString.matches("cluster_[0-9]+\\.wpz")).foreach(Files.delete(_)))
@@ -163,7 +283,7 @@ final class Pipeline(val config: RunConfig,val output: Path,val input: Option[Pa
           }
       case "scenario_metrics"=>
         val base=getPrepared;val reference=text("reference_dir","")
-        val data=if reference.isEmpty then base else Sources.prepare(Sources.load(config,reference,log),base.normalized(0).length)
+        val data=if reference.isEmpty then base else prepareData(loadData(reference),base.normalized(0).length)
         val labels=if reference.isEmpty then data.dataset.series.map(_.label) else getData.series.map(_.label).filter(data.dataset.index.contains)
         require(labels.nonEmpty,"Reference has no series in common with the training scenario")
         Using.resource(new MetricSink(path(dest("new_simulation")),getData.roads)) { sink=>
@@ -180,21 +300,26 @@ final class Pipeline(val config: RunConfig,val output: Path,val input: Option[Pa
       case "estimation"=>variants(names("methods",Vector("avg")),text("second_scenario_dir",""),p.field("percentage_sample").number(100),text("output_prefix","result"))()
       case "estimation_variants"=>
         val selected=names("variants",Vector("avg","base","sample","wavg"))
-        variants(if selected==Vector("all") then Variants.catalog.map(_.key) else selected,text("second_scenario_dir",""),p.field("percentage_sample").number(100),text("output_prefix","result"),p.field("workers").int(1))()
+        variants(if selected==Vector("all") then Variants.catalog.map(_.key) else selected,text("second_scenario_dir",""),p.field("percentage_sample").number(100),text("output_prefix","result"),p.field("workers").int(ActorRuntime.workers("SIMEDAPE_ESTIMATION_WORKERS")))()
       case "pca_estimation"=>
         if model.pca.isEmpty then
           val file=input.filter(Files.isDirectory(_)).getOrElse(output).resolve(text("models_file","pca_models")+".simedape")
-          val loaded=ModelIO.read(file);require(loaded.labels==model.labels,"PCA models and clustering do not align")
+          val loaded=ModelIO.read(file)
+          require(loaded.config.field("intervals").field("observation_mode").text("events")==config.window.observationMode,
+            "Occupancy observation mode differs from the trained model; select the saved mode or train a new model")
+          require(loaded.labels==model.labels,"PCA models and clustering do not align")
           trained=Some(model.copy(pca=loaded.pca))
         val mode=if p.field("use_sp")!=JsNull then (if p.field("use_sp").bool() then "sp" else "ind") else text("mode","sp")
         require(Set("sp","ind","stretched")(mode),"Invalid PCA mode")
         val location=text("second_scenario_dir","")
         val m=model
-        val data=if location.isEmpty then getData else Sources.load(config,location,log)
-        val prepared=Sources.prepare(data,m.length)
-        Using.resource(new MetricSink(path(dest("result_pca")),m.roads)) { sink=>
-          val missing=Estimator.standalonePCA(m,prepared,mode)((label,values)=>{check();sink.append(label,values)})
-          sink.finish(missing,false)
+        val data=if location.isEmpty then getData else loadData(location)
+        val prepared=prepareData(data,m.length)
+        StageActors.one(check) { guard=>
+          Using.resource(new MetricSink(path(dest("result_pca")),m.roads)) { sink=>
+            val missing=Estimator.standalonePCA(m,prepared,mode,guard)((label,values)=>{guard();sink.append(label,values)})
+            guard();sink.finish(missing,false)
+          }
         }
       case "compare"=>
         val real=read(text("real_file","new_simulation"));val prefix=text("output_prefix","compare")
@@ -234,11 +359,19 @@ final class Pipeline(val config: RunConfig,val output: Path,val input: Option[Pa
           if scenario.field("methods").asJsObject.fields.nonEmpty then Reports.savePlots(output,s"${prefix}_compare_$key",sweep=prefix,title=config.name)
         }
       case "selection"=>
-        val data=getData;val m=try Some(model) catch case _: IllegalArgumentException=>None
+        val m=if input.nonEmpty || trained.nonEmpty then Some(model) else None
+        val data=if m.isEmpty then Some(getData) else None
         val strategy=text("strategy","random");val unitFile=text("unit_map_file","")
         val mapping=if unitFile.isEmpty then None else Some(Selection.unitMap(Path.of(unitFile)))
-        val u=Selection.universe(data.series.map(_.vehicles),data.series.map(_.label),m.map(_.clusters.labels.toVector).getOrElse(Vector.fill(data.series.size)(-1)),mapping,text("unit_kind",if mapping.nonEmpty then "person" else "vehicle"))
+        val vehicles=m.map(_.vehicles).getOrElse(data.get.series.map(_.vehicles))
+        val labels=m.map(_.labels).getOrElse(data.get.series.map(_.label))
+        describe("n_series"->JsNumber(labels.size),"membership_source"->JsString(if m.nonEmpty then "trained_model" else "dataset"))
+        log(s"Selecting from ${labels.size} series with ${if m.nonEmpty then "saved model" else "loaded dataset"} memberships")
+        val u=Selection.universe(vehicles,labels,m.map(_.clusters.labels.toVector).getOrElse(Vector.fill(labels.size)(-1)),mapping,text("unit_kind",if mapping.nonEmpty then "person" else "vehicle"))
         val sp=if Selection.spStrategies(strategy) then m.getOrElse(throw IllegalArgumentException("Simulation points required")).clusters.simulationPoints.toVector else Vector.empty
+        if strategy=="centroid_nearest" then
+          require(getData.series.map(_.label)==model.labels,"Selection baseline differs from the trained model; restore its saved data checkpoint")
+          require(getPrepared.means.sameElements(model.means) && getPrepared.stds.sameElements(model.stds),"Selection baseline normalization differs from the trained model")
         val distances=if strategy!="centroid_nearest" then Vector.empty else getPrepared.normalized.indices.map(i=>getPrepared.normalized(i).zip(m.get.clusters.centroids(m.get.clusters.labels(i))).map((a,b)=>math.abs(a-b)).sum).toVector
         val topology=if !strategy.startsWith("topology_") then Map.empty[String,Set[String]] else Selection.topology(Path.of(text("topology_file","")))
         val decisions=if text("decisions_file","").isEmpty then Map.empty[String,Vector[JsValue]] else Selection.decisions(Path.of(text("decisions_file","")))
@@ -248,26 +381,53 @@ final class Pipeline(val config: RunConfig,val output: Path,val input: Option[Pa
         experiment=Some(experiments.ExperimentRunner.run(p.field("experiment_config").asJsObject,Path.of(text("base_dir",".")).toAbsolutePath,output,log,check))
       case other=>throw IllegalArgumentException(s"Unknown stage: $other")
 
-  def run(stages: Vector[StageRequest],progress: JsObject=>Unit=_=>()): JsObject =
+  def run(stages: Vector[StageRequest],progress: JsObject=>Unit=_=>()): JsObject = ActorRuntime.scoped { runtime=>
     Pipeline.validate(stages)
+    snapshotSelection=input.nonEmpty && stages.exists(_.name=="selection") && stages.forall(s=>Set("data_load","process_dataset","selection")(s.name))
+    selectionNeedsValues=stages.exists(s=>s.name=="selection" && s.params.field("strategy").text("random")=="centroid_nearest")
+    trainingRun=recovery.nonEmpty || stages.exists(s=>Set("clustering","warping_paths","pca_train")(s.name)) || (!snapshotSelection && config.json.field("checkpoint_data").bool() && stages.exists(s=>Set("data_load","process_dataset")(s.name)))
+    saveProcessed=trainingRun && config.json.field("checkpoint_data").bool(false)
     def emit(event: JsObject): Unit = try progress(event) catch case control.NonFatal(_)=>()
     emit(obj("event"->JsString("pipeline_start"),"stages"->strings(stages.map(_.name))))
     val start=System.nanoTime()
-    stages.zipWithIndex.foreach { (stage,index)=>
+    val monitor=new RunTelemetry(output,event=>emit(event))
+    telemetry=Some(monitor)
+    try RunActors.run(runtime,stages.size,check) { index=>
+      val stage=stages(index)
       check();val started=System.nanoTime()
       emit(obj("event"->JsString("stage_start"),"index"->JsNumber(index+1),"name"->JsString(stage.name)))
+      monitor.start(index+1,stage.name)
       try
+        if index==0 || Set("clustering","pca_train","warping_paths","model_export")(stage.name) then
+          report(PhaseProgress("storage_preflight"))
+          val storage=Storage.preflight(output)
+          describe("storage"->storage)
+          log(s"Storage preflight: ${storage.compactPrint}")
+        if index==0 && trainingRun then
+          val methods=recovery.map(_.methods).getOrElse(Vector(Option.when(stages.exists(_.name=="warping_paths"))("dtw"),Option.when(stages.exists(_.name=="pca_train"))("pca")).flatten)
+          val targets=if methods.nonEmpty then methods else Vector("dtw")
+          val receiptConfig=stages.find(_.name=="pca_train").fold(config) { stage=>
+            RunConfig(JsObject(config.json.fields+("pca_training"->PcaSelection.stage(config,stage.params).json)))
+          }
+          checkpoints.begin(receiptConfig,targets,recovery.map(r=>new ProcessedCheckpoints(r.source)),recovery.exists(_.reuseDataset),recovery.exists(_.reusePrepared),recovery.filter(_.reuseModel).flatMap(_.modelReference))
+          recovery.foreach(r=>log(s"Recovery from ${r.sourceId}: reusing ${r.reused.mkString(", ")}; running ${stages.map(_.name).mkString(" → ")}"))
         execute(stage);check()
+        monitor.end("completed")
         emit(obj("event"->JsString("stage_end"),"index"->JsNumber(index+1),"name"->JsString(stage.name),"elapsed"->num((System.nanoTime()-started)/1e9)))
       catch case control.NonFatal(e)=>
-        emit(obj("event"->JsString("stage_failed"),"index"->JsNumber(index+1),"name"->JsString(stage.name),"elapsed"->num((System.nanoTime()-started)/1e9),"error"->JsString(e.toString)));throw e
+        monitor.end(if e.isInstanceOf[CancellationException] then "cancelled" else "failed")
+        emit(obj("event"->JsString("stage_failed"),"status"->JsString(if e.isInstanceOf[CancellationException] then "cancelled" else "failed"),"index"->JsNumber(index+1),"name"->JsString(stage.name),"elapsed"->num((System.nanoTime()-started)/1e9),"error"->JsString(e.toString)));throw e
     }
+    finally
+      monitor.close();telemetry=None
     emit(obj("event"->JsString("pipeline_end"),"elapsed"->num((System.nanoTime()-start)/1e9)))
-    val summary=mutable.Map[String,JsValue]("scenario_name"->JsString(config.name),"output_dir"->JsString(output.toString))
+    val summary=mutable.Map[String,JsValue]("scenario_name"->JsString(config.name),"output_dir"->JsString(output.toString),
+      "execution"->obj("worker_budget"->JsNumber(runtime.budget),"coordinator"->JsString("pekko")))
     dataset.foreach(d=>{summary("n_series")=JsNumber(d.series.size);summary("max_size")=JsNumber(d.maxSize)})
     if estimates.nonEmpty then summary("estimation_files")=JsObject(estimates.toMap.map((k,p)=>k->JsString(p.getFileName.toString)))
     experiment.foreach(value=>summary("experimental_results")=value)
     JsObject(summary.toMap)
+  }
 
 object Pipeline:
   val stages: Vector[JsValue] = Using.resource(getClass.getResourceAsStream("/parity/stages.json"))(s=>new String(s.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8).parseJson.values)

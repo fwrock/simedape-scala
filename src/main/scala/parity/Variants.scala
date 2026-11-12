@@ -24,7 +24,8 @@ object Estimator:
     if variant.family=="dtw" then (model.length,variant.interpolation.getOrElse("tslearn"))
     else if variant.family=="pca" && variant.method=="sp" && variant.interpolation.isEmpty then (model.length,"tslearn")
     else (partial.maxSize,"tslearn")
-  def estimate(model: TrainedModel,partial: Prepared,variant: Variant,percentage: Double)(emit: (String,Array[Double])=>Unit): Missing =
+  def estimate(model: TrainedModel,partial: Prepared,variant: Variant,percentage: Double,check: ()=>Unit=()=>())(emit: (String,Array[Double])=>Unit): Missing =
+    check()
     require(percentage>=0 && percentage<=100,"percentage_sample must be in [0,100]")
     def prune(values: Array[Double]): Array[Double] = values.map(v=>if v<0 then 0.0 else v)
     def filtered(cluster: PCACluster,weights: Array[Double]): Array[Double] = if variant.eigenvalueFilter then cluster.model.filter(weights) else weights
@@ -33,38 +34,43 @@ object Estimator:
     if variant.family=="dtw" then
       val source=model.dtw.getOrElse(throw IllegalArgumentException("Model has no DTW paths"))
       for k<-0 until model.clusters.count do
+        check()
         val members=model.clusters.members(k);val sp=model.labels(model.clusters.simulationPoints(k))
         if !observed.contains(sp) then missingSP+=members.length
         else
-          val paths=ModelIO.paths(source,k)
-          val spSeries=partial.normalized(observed(sp))
-          members.zipWithIndex.foreach { (target,local) =>
-            val label=model.labels(target)
-            observed.get(label) match
-              case None => missingSeries+=1
-              case Some(index) =>
-                val (mu,sigma)=variant.method match
-                  case "base" => (model.means(target),model.stds(target))
-                  case "sample" => (partial.means(index),partial.stds(index))
-                  case "avg" => ((model.means(target)+partial.means(index))/2,(model.stds(target)+partial.stds(index))/2)
-                  case "wavg" =>
-                    val p=percentage/100
-                    ((model.means(target)+p*partial.means(index))/(1+p),(model.stds(target)+p*partial.stds(index))/(1+p))
-                  case _ => throw IllegalArgumentException("Invalid DTW normalization")
-                val translated=paths.translate(local,if variant.method=="base" then model.clusters.centroids(k) else spSeries)
-                emit(label,prune(translated.map(_*sigma+mu)))
+          Using.resource(ModelIO.paths(source,k)) { paths=>
+            val spSeries=partial.normalized(observed(sp))
+            members.zipWithIndex.foreach { (target,local) =>
+              check()
+              val label=model.labels(target)
+              observed.get(label) match
+                case None => missingSeries+=1
+                case Some(index) =>
+                  val (mu,sigma)=variant.method match
+                    case "base" => (model.means(target),model.stds(target))
+                    case "sample" => (partial.means(index),partial.stds(index))
+                    case "avg" => ((model.means(target)+partial.means(index))/2,(model.stds(target)+partial.stds(index))/2)
+                    case "wavg" =>
+                      val p=percentage/100
+                      ((model.means(target)+p*partial.means(index))/(1+p),(model.stds(target)+p*partial.stds(index))/(1+p))
+                    case _ => throw IllegalArgumentException("Invalid DTW normalization")
+                  val translated=paths.translate(local,if variant.method=="base" then model.clusters.centroids(k) else spSeries)
+                  emit(label,prune(translated.map(_*sigma+mu)))
+            }
           }
     else
       require(model.pca.nonEmpty,"Model has no PCA models")
       val clusterWeights=scala.collection.mutable.Map.empty[Int,Array[Double]]
       if variant.method=="sp" || (variant.family=="pca_delta" && variant.method!="base") then
         model.pca.foreach { (k,cluster) =>
+          check()
           observed.get(model.labels(model.clusters.simulationPoints(k))).foreach { index =>
             val weights=cluster.model.weights(partial.raw(index),variant.interpolation.nonEmpty,variant.interpolation.getOrElse("linear"))
             clusterWeights(k)=weights
           }
         }
       model.labels.zipWithIndex.foreach { (label,target) =>
+        check()
         val link=label.replaceFirst("-[0-9]+-[0-9]+$", "")
         if !model.roads.contains(link) then missingSeries+=1
         else
@@ -105,40 +111,47 @@ object Estimator:
     Missing(missingSP,missingSeries)
 
   /** One path read and one translation per target for every DTW normalization in a preparation group. */
-  def dtwBatch(model: TrainedModel,partial: Prepared,variants: Vector[Variant],percentage: Double)(emit: (Variant,String,Array[Double])=>Unit): Missing =
+  def dtwBatch(model: TrainedModel,partial: Prepared,variants: Vector[Variant],percentage: Double,check: ()=>Unit=()=>())(emit: (Variant,String,Array[Double])=>Unit): Missing =
+    check()
     require(variants.forall(_.family=="dtw") && percentage>=0 && percentage<=100,"Invalid DTW batch")
     val source=model.dtw.getOrElse(throw IllegalArgumentException("Model has no DTW paths"))
     val observed=partial.dataset.index;var missingSP=0;var missingSeries=0
     for k<-0 until model.clusters.count do
+      check()
       val members=model.clusters.members(k);val sp=model.labels(model.clusters.simulationPoints(k))
       if !observed.contains(sp) then missingSP+=members.length
       else
-        val paths=ModelIO.paths(source,k);val spSeries=partial.normalized(observed(sp))
-        members.zipWithIndex.foreach { (target,local)=>
-          val label=model.labels(target)
-          observed.get(label) match
-            case None=>missingSeries+=1
-            case Some(index)=>
-              val translated=if variants.exists(_.method!="base") then paths.translate(local,spSeries) else Array.empty[Double]
-              val baseline=if variants.exists(_.method=="base") then paths.translate(local,model.clusters.centroids(k)) else Array.empty[Double]
-              variants.foreach { v=>
-                val factor=v.method match
-                  case "base"=>0.0
-                  case "sample"=>Double.PositiveInfinity
-                  case "avg"=>1.0
-                  case "wavg"=>percentage/100
-                  case _=>throw IllegalArgumentException("Invalid normalization")
-                val (mean,std)=if factor.isPosInfinity then (partial.means(index),partial.stds(index)) else ((model.means(target)+factor*partial.means(index))/(1+factor),(model.stds(target)+factor*partial.stds(index))/(1+factor))
-                emit(v,label,(if v.method=="base" then baseline else translated).map(x=>math.max(0,x*std+mean)))
-              }
+        Using.resource(ModelIO.paths(source,k)) { paths=>
+          val spSeries=partial.normalized(observed(sp))
+          members.zipWithIndex.foreach { (target,local)=>
+            check()
+            val label=model.labels(target)
+            observed.get(label) match
+              case None=>missingSeries+=1
+              case Some(index)=>
+                val translated=if variants.exists(_.method!="base") then paths.translate(local,spSeries) else Array.empty[Double]
+                val baseline=if variants.exists(_.method=="base") then paths.translate(local,model.clusters.centroids(k)) else Array.empty[Double]
+                variants.foreach { v=>
+                  val factor=v.method match
+                    case "base"=>0.0
+                    case "sample"=>Double.PositiveInfinity
+                    case "avg"=>1.0
+                    case "wavg"=>percentage/100
+                    case _=>throw IllegalArgumentException("Invalid normalization")
+                  val (mean,std)=if factor.isPosInfinity then (partial.means(index),partial.stds(index)) else ((model.means(target)+factor*partial.means(index))/(1+factor),(model.stds(target)+factor*partial.stds(index))/(1+factor))
+                  emit(v,label,(if v.method=="base" then baseline else translated).map(x=>math.max(0,x*std+mean)))
+                }
+          }
         }
     Missing(missingSP,missingSeries)
 
-  def standalonePCA(model: TrainedModel,partial: Prepared,mode: String)(emit: (String,Array[Double])=>Unit): Missing =
-    if mode=="sp" then estimate(model,partial,Variants.get("pca_sp"),100)(emit)
+  def standalonePCA(model: TrainedModel,partial: Prepared,mode: String,check: ()=>Unit=()=>())(emit: (String,Array[Double])=>Unit): Missing =
+    check()
+    if mode=="sp" then estimate(model,partial,Variants.get("pca_sp"),100,check)(emit)
     else
       var missing=0
       partial.dataset.series.indices.foreach { i=>
+        check()
         val row=partial.dataset.series(i);val raw=partial.raw(i)
         if !model.roads.contains(row.link) then missing+=1
         else

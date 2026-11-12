@@ -40,3 +40,64 @@ input, run a real-city accuracy campaign, certify the external HTC service busin
 logic, or establish browser/UI acceptance. The optional HTC routes are integrations;
 those Python business implementations have not been ported into Scala. Shared
 services and the reference Python implementation were left running unchanged.
+
+## ClickHouse binary reads — 2026-11-04
+
+The ClickHouse source, binary source, configuration and native pipeline/API suites passed
+13 targeted tests. Binary tests cover JSON agreement for regular occupancy and legacy
+series (including vehicle membership), Unicode and multi-byte string lengths, every
+truncated-row prefix, oversized/malformed lengths, HTTP failures, configuration validation
+and persisted read measurements. After fixing binary output types with explicit non-nullable
+casts, the four binary tests passed again and a real ClickHouse round trip was benchmarked.
+
+The opt-in `ClickHouseReadBenchmark` read one million synthetic events across 1,000 links
+from an isolated ClickHouse 24.8.14.39 container over uncompressed loopback HTTP. It warmed
+up each format once, then alternated three measured reads per format. Median event-load
+time was **2.237 s for JSON** and **1.038 s for RowBinary** (**2.16×**). Response bytes fell
+from 85,169,000 to 32,779,000 (**61.5% less**). Every dataset hash matched, including series
+values, vehicle membership and road metadata. Queries created no changes to an existing
+user database; the synthetic fixture lived in a temporary container.
+
+[Recorded measurements](benchmarks/clickhouse-read-2026-11-04.json) include individual client
+times, server `system.query_log` records, environment details and fixture SQL. Reproduce
+with the benchmark command in the README after creating the documented synthetic table
+and CSV, or point the command at a completed real run. These warm-cache synthetic results
+do not establish speedup on the user's long-running dataset. Sampled whole-JVM heap is
+reported for diagnostics and does not establish isolated memory savings.
+
+## Dynamic DTW scheduling and FastDTW — 2026-11-10
+
+All 79 Scala tests in 25 suites passed with sequential suite execution, including
+explicit concurrent-run/worker tests. The first concurrent-suite run hit the
+job-storage fixture's five-second deadline; suites now run sequentially because
+they share the JVM actor budget and native settings. Assembly succeeded.
+
+New checks cover shared DTW memory admission/release, ordered multi-batch output
+in both portable precisions, cancellation cleanup, FastDTW endpoint/cumulative-cost
+invariants, full-window comparison with an independent DTW oracle, model reloads,
+and saved-config/stage-parameter precedence. Existing exact reference cases remain
+unchanged. UI type-checking, backend routing, warping configuration and translation
+tests passed; Compose configuration passed without restarting services.
+
+The warmed synthetic compute-and-store benchmark measured a 1.63× median speedup
+for four-worker exact batches over cluster scheduling on one cluster of 256 series
+with 1,024 samples. Exact path-array hashes matched. FastDTW changed the paths and
+was measured separately; downstream accuracy was not evaluated. See
+[execution details](ACTOR_EXECUTION.md#scheduling-benchmark--2026-11-10) and
+[raw results](benchmarks/dynamic-warping-2026-11-10.json).
+
+
+### Large DTW storage follow-up — 2026-11-10
+
+Removed the total-step signed-32-bit ceiling while retaining the portable array
+layout. A sparse-file test reads/translates path steps above 2^31 and parses
+64-bit NPY dimensions without allocating billions of elements. Forced-spill
+fixtures verify random access, final costs and temporary-file cleanup on normal
+close and partial read failure. Legacy model and estimation fixtures remain
+covered. All 84 tests in 26 suites passed; checkpoint recovery and incomplete-fit
+status are regression-tested. Eight deployment/resource-profile tests also passed.
+
+Beluga's deployed Scala heap was changed from 64 GiB to 128 GiB after checking
+there were no active jobs. The environment was backed up, only the Scala container
+was recreated, and its actual Java command plus health response were verified.
+This heap change did not deploy the new storage code or start a training job.

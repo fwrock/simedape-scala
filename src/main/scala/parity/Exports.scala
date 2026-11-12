@@ -23,7 +23,8 @@ object Exports:
       paths.iterator().asScala.map(_.getFileName.toString).filter(n=>n.startsWith(prefix+"_") && n.endsWith(".json")).map(_.stripPrefix(prefix+"_").stripSuffix(".json")).filterNot(exclude).toVector.sorted
     }
   def classify(name: String,clustering: String): String =
-    if name.endsWith(".pdf") then "report"
+    if name=="run_metrics.json" then "resource_metrics"
+    else if name.endsWith(".pdf") then "report"
     else if name.stripSuffix(".json")==clustering then "clustering"
     else Vector("new_simulation"->"real_metrics","simulation_points"->"simulation_points","dataset_cluster_"->"cluster_dataset","selective_instances"->"selective_instantiation","time_series_labels"->"labels","compare_"->"comparison","sweep_"->"sweep","result_"->"estimation").find((p,_)=>name.startsWith(p)).map(_._2).getOrElse("other")
   def artifacts(root: Path,clustering: String="clustering"): Vector[JsValue] =

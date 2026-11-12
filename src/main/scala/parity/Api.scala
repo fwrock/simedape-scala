@@ -17,7 +17,8 @@ import scala.jdk.CollectionConverters.*
 final class Api(val root: Path,platformURL: Option[String]=sys.env.get("SIMEDAPE_PLATFORM_API_URL"))(using system: ActorSystem[?]) extends AutoCloseable:
   Files.createDirectories(root)
   private val configs=root.resolve("configs");Files.createDirectories(configs)
-  val jobs=new Jobs(root.resolve("jobs"),sys.env.get("SIMEDAPE_JOB_WORKERS").fold(1)(_.toInt))
+  val jobs=new Jobs(root.resolve("jobs"),sys.env.get("SIMEDAPE_JOB_WORKERS").fold(1)(_.toInt),
+    selectionParallelism=sys.env.get("SIMEDAPE_SELECTION_WORKERS").fold(1)(_.toInt))
   private val executor=Executors.newFixedThreadPool(4)
   private given ExecutionContext=ExecutionContext.fromExecutor(executor)
   val platform=new PlatformApi(root,platformURL)
@@ -34,8 +35,17 @@ final class Api(val root: Path,platformURL: Option[String]=sys.env.get("SIMEDAPE
     val job=jobs.get(id);val meta=job.field("meta");val out=Path.of(meta.field("output_dir").text())
     def response(value: JsObject): HttpResponse = json(JsObject(value.fields+("run_id"->JsString(id))))
     resource match
-      case ""=>json(job)
+      case ""=>json(JsObject(job.fields+("logs"->(job.field("logs") match
+        case JsArray(lines)=>JsString(lines.map(_.text()).mkString("\n"))
+        case text=>text))))
       case "progress"=>response(JsObject(job.fields.filter((k,_)=>Set("name","status","created_at","started_at","finished_at","error")(k))++job.field("progress").asJsObject.fields+("data_source"->meta.field("data_source"))))
+      case "metrics"=>
+        val file=out.resolve("run_metrics.json")
+        if !Files.isRegularFile(file) then throw new FileNotFoundException("This run has no resource metrics")
+        val value=Json.read(file).asJsObject
+        if params.get("download").contains("1") then
+          json(value).withHeaders(headers.`Content-Disposition`(headers.ContentDispositionTypes.attachment,Map("filename"->s"$id-metrics.json")))
+        else response(value)
       case "artifacts"=>response(obj("output_dir"->meta.field("output_dir"),"data_source"->meta.field("data_source"),"artifacts"->JsArray(Exports.artifacts(out,meta.field("clustering_file").text("clustering")))))
       case "model"=>response(Exports.model(out))
       case "clustering-report"=>
@@ -94,6 +104,16 @@ final class Api(val root: Path,platformURL: Option[String]=sys.env.get("SIMEDAPE
           options(complete(StatusCodes.NoContent)),
           platform.route,
           path("health")(get(complete(json(obj("status"->JsString("ok")))))),
+          path("jobs" / "scheduling") {
+            concat(get(async(json(jobs.scheduling))),put { entity(as[String]) { body=>async {
+              val value=body.parseJson.asJsObject
+              require(value.fields.keySet==Set("selection_parallelism"),"Expected selection_parallelism only")
+              val count=value.field("selection_parallelism") match
+                case JsNumber(n) if n.isValidInt=>n.toInt
+                case _=>throw IllegalArgumentException("selection_parallelism must be an integer")
+              json(jobs.configureSelection(count).get(10,java.util.concurrent.TimeUnit.SECONDS))
+            } } })
+          },
           path("simulations") { get { parameterMap { params=>async {
             val cfg=RunConfig(params.get("config").map(config).getOrElse(Configuration.normalize(Json.empty)))
             try json(obj("source"->JsString("clickhouse"),"simulations"->Sources.simulations(cfg)))
@@ -128,6 +148,20 @@ final class Api(val root: Path,platformURL: Option[String]=sys.env.get("SIMEDAPE
               val in=cfg.json.field("input_dir").text();val id=jobs.submit(cfg,stages,out,if in.isEmpty then None else Some(Path.of(in)),request.field("name").text(),if ref.isInstanceOf[JsString] then ref else JsNull)
               json(obj("run_id"->JsString(id)),StatusCodes.Accepted)
             } }))
+          },
+          path("runs" / Segment / "resume-plan") { id=>
+            post(entity(as[String]) { body=>async {
+              json(TrainingRecovery.plan(jobs.get(id),body.parseJson.asJsObject).json)
+            } })
+          },
+          path("runs" / Segment / "resume") { id=>
+            post(entity(as[String]) { body=>async {
+              val plan=TrainingRecovery.plan(jobs.get(id),body.parseJson.asJsObject)
+              val out=plan.source.resolveSibling(plan.source.getFileName.toString+"-resume-"+java.util.UUID.randomUUID().toString.take(8))
+              val cfg=RunConfig(JsObject(plan.config.json.fields+("output_dir"->JsString(out.toString))))
+              val next=jobs.submit(cfg,plan.stages,out,Some(plan.source),jobs.get(id).field("name").text()+" · resume",recovery=Some(plan))
+              json(obj("run_id"->JsString(next),"output_dir"->JsString(out.toString),"plan"->plan.json),StatusCodes.Accepted)
+            } })
           },
           pathPrefix("runs" / Segment) { id=>
             extractRequest { request=>
