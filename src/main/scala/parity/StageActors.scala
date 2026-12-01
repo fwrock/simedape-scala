@@ -2,7 +2,7 @@ package org.interscity.htc.parity
 
 import org.apache.pekko.actor.typed.{Behavior,PostStop}
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
-import java.util.concurrent.{CompletableFuture,ConcurrentLinkedQueue,ExecutionException,TimeUnit,TimeoutException}
+import java.util.concurrent.{CompletableFuture,ConcurrentLinkedQueue,ExecutionException,TimeUnit,TimeoutException,CancellationException}
 import java.util.concurrent.atomic.AtomicReference
 import scala.collection.mutable
 import scala.util.{Failure,Success}
@@ -91,6 +91,8 @@ private[parity] object StageActors:
           case _: InterruptedException=>
             interrupted=true;fail(new java.util.concurrent.CancellationException("Stage interrupted"))
           case error: ExecutionException=>throw error.getCause
+          // Java 25 may wrap a cancelled CompletableFuture with a new exception named "get".
+          case error: CancellationException=>throw Option(aborted.get()).getOrElse(Option(error.getCause).getOrElse(error))
       observe();guard()
     finally
       fail(new java.util.concurrent.CancellationException("Stage stopped"))

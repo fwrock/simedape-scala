@@ -49,8 +49,7 @@ final class Api(val root: Path,platformURL: Option[String]=sys.env.get("SIMEDAPE
       case "artifacts"=>response(obj("output_dir"->meta.field("output_dir"),"data_source"->meta.field("data_source"),"artifacts"->JsArray(Exports.artifacts(out,meta.field("clustering_file").text("clustering")))))
       case "model"=>response(Exports.model(out))
       case "clustering-report"=>
-        val model=ModelIO.read(Exports.modelFile(out))
-        response(model.report.getOrElse(throw new FileNotFoundException("Model has no clustering report")).api(params.get("cluster").map(_.toInt),params.getOrElse("near","5").toInt,params.getOrElse("far","5").toInt))
+        response(ModelIO.clusteringReport(Exports.modelFile(out)).api(params.get("cluster").map(_.toInt),params.getOrElse("near","5").toInt,params.getOrElse("far","5").toInt))
       case "model/download"=>
         val file=Exports.modelFile(out)
         HttpResponse(entity=HttpEntity.Default(ContentTypes.`application/octet-stream`,Files.size(file),org.apache.pekko.stream.scaladsl.FileIO.fromPath(file))).withHeaders(headers.`Content-Disposition`(headers.ContentDispositionTypes.attachment,Map("filename"->s"$id.simedape")))

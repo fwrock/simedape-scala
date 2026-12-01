@@ -168,7 +168,8 @@ object Reports:
       val out=new ByteArrayOutputStream();doc.save(out);out.toByteArray
     def close(): Unit = {if stream!=null then stream.close();doc.close()}
 
-  def build(root: Path,params: Map[String,String]=Map.empty,compare: String="compare",sweep: String="sweep",title: String="SimEDaPE"): ReportPackage =
+  def build(root: Path,params: Map[String,String]=Map.empty,compare: String="compare",sweep: String="sweep",title: String="SimEDaPE",onPhase: PhaseProgress=>Unit=_=>()): ReportPackage =
+    onPhase(PhaseProgress("compare_report_load",restart=true))
     val matrix=Exports.comparison(root,compare);val methods=matrix.field("methods").names
     if methods.isEmpty then throw new FileNotFoundException("No comparisons to report")
     val metrics=matrix.field("metrics").values.map(_.field("key").text())
@@ -225,12 +226,39 @@ object Reports:
       val xs=sw.field("scenarios").values.map(_.field("percentage").number())
       val series=picked.map(m=>display(m)->sw.field("mape").field(metric).field(m).values.map {case JsNumber(n)=>Some(n.toDouble);case _=>None})
       render+=("sweep"->((p: PDF)=>p.lines(s"MAPE (%) · $metric",xs,series)))
-    render.foreach((name,draw)=>figures+=name->Using.resource(new PDF(title))(p=>{draw(p);p.bytes()}))
+    onPhase(PhaseProgress("compare_report_figures",Some(0L),Some(render.size.toLong),"figures",restart=true))
+    render.zipWithIndex.foreach { (entry,index)=>
+      val (name,draw)=entry
+      figures+=name->Using.resource(new PDF(title))(p=>{draw(p);p.bytes()})
+      onPhase(PhaseProgress("compare_report_figures",Some(index+1L),Some(render.size.toLong),"figures",obj("figure"->JsString(name))))
+    }
+    onPhase(PhaseProgress("compare_report_pdf",restart=true))
     val cover=dictionary.field("cover").names.map(_.replace("{n}",methods.size.toString).replace("{metric}",metricLabel(metric)).replace("{method}",display(method)))
-    val pdf=Using.resource(new PDF(title)) { p=>p.overview(cover);tables.foreach(p.table);render.foreach(_._2(p));p.bytes() }
+    val totalPagesWork=tables.size+render.size+1L
+    val pdf=Using.resource(new PDF(title)) { p=>
+      p.overview(cover)
+      onPhase(PhaseProgress("compare_report_pdf",Some(0L),Some(totalPagesWork),"sections"))
+      tables.zipWithIndex.foreach { (table,index)=>
+        p.table(table)
+        onPhase(PhaseProgress("compare_report_pdf",Some(index+1L),Some(totalPagesWork),"sections",obj("table"->JsString(table.name))))
+      }
+      render.zipWithIndex.foreach { (entry,index)=>
+        entry._2(p)
+        onPhase(PhaseProgress("compare_report_pdf",Some(tables.size+index+1L),Some(totalPagesWork),"sections",obj("figure"->JsString(entry._1))))
+      }
+      val bytes=p.bytes()
+      onPhase(PhaseProgress("compare_report_pdf",Some(totalPagesWork),Some(totalPagesWork),"sections"))
+      bytes
+    }
     ReportPackage(pdf,tables.toVector.map(t=>t.name->latex(t)),figures.toVector,obj("title"->JsString(title),"methods"->JsNumber(methods.size),"shown"->strings(shown),"metric"->JsString(metric),"method"->JsString(method),"names"->JsString(names),"lang"->JsString(lang),"cover"->strings(cover)))
 
-  def savePlots(root: Path,prefix: String="compare",sweep: String="sweep",title: String="SimEDaPE"): Unit =
-    val report=build(root,compare=prefix,sweep=sweep,title=title);val plots=root.resolve("plots");Files.createDirectories(plots)
+  def savePlots(root: Path,prefix: String="compare",sweep: String="sweep",title: String="SimEDaPE",onPhase: PhaseProgress=>Unit=_=>()): Unit =
+    val report=build(root,compare=prefix,sweep=sweep,title=title,onPhase=onPhase);val plots=root.resolve("plots");Files.createDirectories(plots)
+    onPhase(PhaseProgress("compare_report_write",Some(0L),Some(report.figures.size+1L),"files",restart=true))
     Files.write(plots.resolve(s"${Exports.valid(prefix)}_consolidated.pdf"),report.pdf)
-    report.figures.foreach((name,bytes)=>Files.write(plots.resolve(s"${prefix}_$name.pdf"),bytes))
+    onPhase(PhaseProgress("compare_report_write",Some(1L),Some(report.figures.size+1L),"files"))
+    report.figures.zipWithIndex.foreach { (entry,index)=>
+      val (name,bytes)=entry
+      Files.write(plots.resolve(s"${prefix}_$name.pdf"),bytes)
+      onPhase(PhaseProgress("compare_report_write",Some(index+2L),Some(report.figures.size+1L),"files",obj("figure"->JsString(name))))
+    }

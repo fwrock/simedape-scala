@@ -68,6 +68,7 @@
     "description": "Treina modelos K-Shape + PCA por cluster usando o dataset completo (100%).",
     "parameters": [
       "n_components",
+      "centering",
       "models_file",
       "load_from_disk",
       "selection_mode",

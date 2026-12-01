@@ -57,6 +57,13 @@ class PcaSelectionSpec extends AnyFlatSpec with Matchers:
     val changed=TrainingRecovery.plan(job,obj("pca_training"->obj("selection_mode"->JsString("variance"),"variance_threshold"->num(.99))))
     changed.stages.map(_.name) shouldBe Vector("data_load","process_dataset","pca_train","model_export")
     changed.reuseDataset shouldBe true;changed.reusePrepared shouldBe true
+    val originChanged=TrainingRecovery.plan(job,obj("pca_training"->JsObject(selection.fields+("centering"->JsString("simulation_point")))))
+    originChanged.stages.map(_.name) shouldBe Vector("data_load","process_dataset","pca_train","model_export")
+    originChanged.reuseDataset shouldBe true;originChanged.reusePrepared shouldBe true
+    val originOutput=root.resolve("sp-recovery")
+    new Pipeline(originChanged.config,originOutput,Some(source),recovery=Some(originChanged)).run(originChanged.stages)
+    ModelIO.read(originOutput.resolve("model.simedape")).config.field("pca_training").field("centering").text() shouldBe "simulation_point"
+    ModelIO.read(source.resolve("model.simedape")).config.field("pca_training").field("centering") shouldBe JsNull
     ModelIO.deletePathSpools(csv)
     val out=root.resolve("changed")
     new Pipeline(changed.config,out,Some(source),recovery=Some(changed)).run(changed.stages)
@@ -81,4 +88,46 @@ class PcaSelectionSpec extends AnyFlatSpec with Matchers:
     trained.pca(0).trainWeights.length shouldBe n
     trained.pca(0).model.varianceRatio().sum shouldBe 1d +- 1e-10
     logs.exists(_.contains("solver=batched covariance")) shouldBe true
+  }
+
+  "Simulation-point centering" should "persist a fixed training origin and transfer observed SP changes through delta weights" in temporary { root=>
+    val raw=Vector(Array(10d,20d,30d,40d),Array(12d,20d,30d,40d),Array(14d,20d,30d,40d))
+    val rows=raw.zipWithIndex.map((x,i)=>Series(i.toString,0,4,x,Vector.empty))
+    val roads=rows.map(r=>r.link->Road(r.link,100,1000,10)).toMap
+    val data=Sources.prepare(Dataset(rows,roads,Map.empty,"fixture"),4)
+    val groups=Clusters(Array(0,0,0),Array(data.normalized(0)),Array(0))
+    val base=TrainedModel(Json.empty,rows.map(_.label),groups,data.means,data.stds,roads,rows.map(_.vehicles))
+    val trained=Training.pca(base,data,1,centering="simulation_point")
+    trained.pca(0).model.mean().toVector shouldBe data.raw(0).toVector
+    trained.pca(0).spWeights.foreach(_ shouldBe (0d +- 1e-12))
+    val destination=root.resolve("sp.simedape")
+    val summary=ModelIO.write(destination,trained).field("summary").field("pca")
+    summary.field("centering").text() shouldBe "simulation_point"
+    summary.field("spectrum_measure").text() shouldBe "residual_energy"
+    intercept[IllegalArgumentException] {
+      new Pipeline(RunConfig(obj("pca_training"->obj("centering"->JsString("cluster_mean")))),root.resolve("load-mismatch"),Some(destination))
+        .execute(StageRequest("pca_train",obj("load_from_disk"->JsBoolean(true))))
+    }.getMessage should include("Saved PCA centering differs")
+    val loaded=ModelIO.read(destination)
+    loaded.config.field("pca_training").field("centering").text() shouldBe "simulation_point"
+    val partialRows=rows.map(r=>r.copy(values=Array(13d,20d,30d,40d)))
+    val partial=Sources.prepare(Dataset(partialRows,roads,Map.empty,"partial"),4)
+    val predicted=scala.collection.mutable.Map.empty[String,Array[Double]]
+    Estimator.estimate(loaded,partial,Variants.get("pca_d_delta"),100)((label,values)=>{predicted(label)=values;()})
+    rows.indices.foreach { i=>predicted(rows(i).label)(0) shouldBe (raw(i)(0)+3d +- 1e-8) }
+    val constantRows=rows.map(r=>r.copy(values=raw(0).clone()))
+    val constantData=Sources.prepare(Dataset(constantRows,roads,Map.empty,"constant"),4)
+    val constantModel=Training.pca(base,constantData,2,centering="simulation_point")
+    Estimator.estimate(constantModel,constantData,Variants.get("pca_sp_linear_eig"),100)((_,values)=>values.foreach(_.isFinite shouldBe true))
+    val folder=root.resolve("parts");Files.createDirectories(folder)
+    val selection=PcaSelection(components=1,centering="simulation_point")
+    PcaArtifacts.save(folder,trained,1,0,trained.pca(0),"signature",()=>(),Some(selection))
+    PcaArtifacts.load(folder,trained,1,"signature",()=>(),Some(selection)).size shouldBe 1
+    PcaArtifacts.load(folder,trained,1,"signature",()=>(),Some(PcaSelection(components=1))).isEmpty shouldBe true
+  }
+  it should "validate centering settings and inherit the configured rank" in {
+    intercept[IllegalArgumentException] {PcaSelection.read(obj("centering"->JsString("wrong")))}
+    intercept[IllegalArgumentException] {PcaSelection.read(obj("centering"->JsBoolean(true)))}
+    val config=RunConfig(obj("pca_training"->obj("n_components"->JsNumber(7))))
+    PcaSelection.stage(config,obj("centering"->JsString("simulation_point"))) shouldBe PcaSelection(components=7,centering="simulation_point")
   }

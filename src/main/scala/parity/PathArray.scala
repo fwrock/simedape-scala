@@ -23,7 +23,7 @@ private[parity] object PathArray:
     def number(index: Long): Double = data.number(position(index))
     def close(): Unit = ()
 
-  private[parity] final class Disk(file: Path,header: Npy.Header,deleteOnClose: Boolean=true) extends PathArray:
+  private[parity] final class Disk(val file: Path,val header: Npy.Header,deleteOnClose: Boolean=true) extends PathArray:
     require(header.shape.size==1 && header.dtype.matches("[<>=|](f[48]|[iu][1248]|b1)"),"Expected a numeric path array")
     private val width=header.dtype.drop(2).toInt
     private val channel=FileChannel.open(file,StandardOpenOption.READ)
@@ -40,7 +40,7 @@ private[parity] object PathArray:
         buffer.clear();buffer.limit(math.min(buffer.capacity().toLong,header.bytes-base).toInt)
         var read=0L
         while buffer.hasRemaining do
-          val n=channel.read(buffer,base+read)
+          val n=BlockingIo() {channel.read(buffer,base+read)}
           if n<0 then throw EOFException("Truncated disk-backed path array")
           read+=n
         buffer.flip()
@@ -70,21 +70,38 @@ private[parity] object PathArray:
         finally if deleteOnClose then Files.deleteIfExists(file)
     }
 
-  def read(stream: InputStream,maxInMemoryBytes: Long,cache: Path): PathArray =
-    val header=Npy.readHeader(stream)
+  def read(stream: InputStream,maxInMemoryBytes: Long,cache: Path,check: ()=>Unit=()=>(),progress: (Long,Long,Boolean)=>Unit=(_,_,_)=>()): PathArray =
+    readPayload(stream,Npy.readHeader(stream),maxInMemoryBytes,cache,check,progress)
+
+  private[parity] def readPayload(stream: InputStream,header: Npy.Header,maxInMemoryBytes: Long,cache: Path,
+    check: ()=>Unit,progress: (Long,Long,Boolean)=>Unit,retainDisk: Boolean=false): PathArray =
     require(header.shape.size==1 && header.dtype.matches("[<>=|](f[48]|[iu][1248]|b1)"),"Expected a numeric path array")
+    check()
+    val spilled=header.bytes>maxInMemoryBytes || header.bytes>=Int.MaxValue || header.elements>Int.MaxValue
+    progress(0L,header.bytes,spilled)
+    def copy(out: java.io.OutputStream): Long =
+      val buffer=new Array[Byte](1024*1024);var done=0L
+      var n=stream.read(buffer)
+      while n>=0 do
+        check()
+        if n>0 then {out.write(buffer,0,n);done+=n;progress(done,header.bytes,spilled)}
+        n=stream.read(buffer)
+      done
     if header.bytes<=maxInMemoryBytes && header.bytes<Int.MaxValue && header.elements<=Int.MaxValue then
-      val data=stream.readNBytes(header.bytes.toInt)
-      require(data.length.toLong==header.bytes,"Truncated NPY path member")
+      val data=new Array[Byte](header.bytes.toInt);var done=0
+      while done<data.length do
+        check()
+        val n=stream.read(data,done,math.min(1024*1024,data.length-done))
+        require(n>0,"Truncated NPY path member");done+=n;progress(done.toLong,header.bytes,false)
       new Memory(Npy.ArrayData(header.dtype,header.shape.map(_.toInt),data))
     else
       Files.createDirectories(cache)
       val file=Files.createTempFile(cache,".path-array-",".tmp")
       try
-        val copied=Storage.writing(file,"Cache large DTW array") {
-          Using.resource(Files.newOutputStream(file))(stream.transferTo)
-        }
+        val copied=DtwDiskSpace.writing(cache,header.bytes) {Storage.writing(file,"Cache large DTW array") {
+          Using.resource(Files.newOutputStream(file))(copy)
+        }}
         require(copied==header.bytes,"Truncated or oversized NPY path member")
-        new Disk(file,header)
+        new Disk(file,header,deleteOnClose = !retainDisk)
       catch case scala.util.control.NonFatal(error)=>
         Files.deleteIfExists(file);throw error

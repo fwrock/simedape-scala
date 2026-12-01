@@ -125,3 +125,28 @@ class ActorJobsSpec extends AnyFlatSpec with Matchers:
       jobs.close();kit.shutdownTestKit()
       Using.resource(Files.walk(root))(_.iterator().asScala.toVector.reverse.foreach(Files.delete(_)))
   }
+
+  it should "bound shutdown waiting while a metadata writer is blocked" in {
+    val kit=ActorTestKit("BoundedShutdownSpec")
+    given ActorSystem[?]=kit.system
+    val root=Files.createTempDirectory("bounded-job-shutdown-")
+    val started=new CountDownLatch(1);val release=new CountDownLatch(1)
+    val executor=Executors.newVirtualThreadPerTaskExecutor()
+    val block=new java.util.concurrent.atomic.AtomicBoolean(false)
+    val jobs=new Jobs(root.resolve("jobs"),writeRecord=(path,value)=>{
+      if block.get() && value.field("name").text()=="blocked" then {started.countDown();require(release.await(10,TimeUnit.SECONDS))}
+      Json.write(path,value)
+    },shutdownSeconds=0.1)
+    try
+      val id=jobs.submit(RunConfig(obj("scenario_dir"->JsString(root.resolve("absent").toString))),Vector(StageRequest("data_load")),root.resolve("output"),None)
+      // Hold the record lock in a persisted update, independently of worker cancellation.
+      block.set(true)
+      val writer=executor.submit(new Callable[Unit]:
+        def call(): Unit={jobs.submit(RunConfig(obj("scenario_dir"->JsString(root.resolve("absent").toString))),Vector(StageRequest("data_load")),root.resolve("writer-output"),None,name="blocked");()}
+      )
+      started.await(5,TimeUnit.SECONDS) shouldBe true
+      val before=System.nanoTime();jobs.close()
+      (System.nanoTime()-before)/1e9 should be < 2.0
+      release.countDown();writer.get(5,TimeUnit.SECONDS)
+    finally {block.set(false);release.countDown();executor.shutdownNow();jobs.close();kit.shutdownTestKit();ModelIO.deletePathSpools(root)}
+  }

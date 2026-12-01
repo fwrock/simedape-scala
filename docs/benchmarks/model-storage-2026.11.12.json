@@ -1,0 +1,219 @@
+{
+  "date": "2026-11-12",
+  "release": "platform-2026.11.12-model-io",
+  "baseline": {
+    "series": 50000,
+    "seed": 413,
+    "kind": "synthetic-storage",
+    "samples": [
+      {
+        "iteration": 0,
+        "write_seconds": 2.350003294,
+        "read_seconds": 0.647363795,
+        "file_bytes": 14081803
+      },
+      {
+        "iteration": 1,
+        "write_seconds": 2.055136416,
+        "read_seconds": 0.387553169,
+        "file_bytes": 14081803
+      },
+      {
+        "iteration": 2,
+        "write_seconds": 1.941335741,
+        "read_seconds": 0.400621587,
+        "file_bytes": 14081803
+      },
+      {
+        "iteration": 3,
+        "write_seconds": 1.884187166,
+        "read_seconds": 0.320637727,
+        "file_bytes": 14081803
+      }
+    ],
+    "rank": 32,
+    "length": 64,
+    "notes": "Iteration 0 is warm-up; same JVM and local filesystem. Not an urban workload or isolated peak RSS benchmark."
+  },
+  "release_run": {
+    "series": 50000,
+    "seed": 413,
+    "read_profiles": [
+      {
+        "seconds": 0.264929773,
+        "retained_pca_weight_bytes": 12800000,
+        "profile": "full",
+        "iteration": 0,
+        "retained_report_value_bytes": 1600000,
+        "thread_allocated_bytes": 84218328
+      },
+      {
+        "seconds": 0.249410966,
+        "retained_pca_weight_bytes": 12800000,
+        "profile": "pca_inference",
+        "iteration": 0,
+        "retained_report_value_bytes": 0,
+        "thread_allocated_bytes": 58935992
+      },
+      {
+        "seconds": 0.025313559,
+        "retained_pca_weight_bytes": 0,
+        "profile": "dtw_inference",
+        "iteration": 0,
+        "retained_report_value_bytes": 0,
+        "thread_allocated_bytes": 11292576
+      },
+      {
+        "seconds": 0.269879447,
+        "retained_pca_weight_bytes": 12800000,
+        "profile": "full",
+        "iteration": 1,
+        "retained_report_value_bytes": 1600000,
+        "thread_allocated_bytes": 84712248
+      },
+      {
+        "seconds": 0.243134507,
+        "retained_pca_weight_bytes": 12800000,
+        "profile": "pca_inference",
+        "iteration": 1,
+        "retained_report_value_bytes": 0,
+        "thread_allocated_bytes": 59362392
+      },
+      {
+        "seconds": 0.023575901,
+        "retained_pca_weight_bytes": 0,
+        "profile": "dtw_inference",
+        "iteration": 1,
+        "retained_report_value_bytes": 0,
+        "thread_allocated_bytes": 10745024
+      },
+      {
+        "seconds": 0.266127614,
+        "retained_pca_weight_bytes": 12800000,
+        "profile": "full",
+        "iteration": 2,
+        "retained_report_value_bytes": 1600000,
+        "thread_allocated_bytes": 84436544
+      },
+      {
+        "seconds": 0.226447829,
+        "retained_pca_weight_bytes": 12800000,
+        "profile": "pca_inference",
+        "iteration": 2,
+        "retained_report_value_bytes": 0,
+        "thread_allocated_bytes": 58870200
+      },
+      {
+        "seconds": 0.015204118,
+        "retained_pca_weight_bytes": 0,
+        "profile": "dtw_inference",
+        "iteration": 2,
+        "retained_report_value_bytes": 0,
+        "thread_allocated_bytes": 10485600
+      },
+      {
+        "seconds": 0.27392353,
+        "retained_pca_weight_bytes": 12800000,
+        "profile": "full",
+        "iteration": 3,
+        "retained_report_value_bytes": 1600000,
+        "thread_allocated_bytes": 84130368
+      },
+      {
+        "seconds": 0.2451029,
+        "retained_pca_weight_bytes": 12800000,
+        "profile": "pca_inference",
+        "iteration": 3,
+        "retained_report_value_bytes": 0,
+        "thread_allocated_bytes": 59681528
+      },
+      {
+        "seconds": 0.015464392,
+        "retained_pca_weight_bytes": 0,
+        "profile": "dtw_inference",
+        "iteration": 3,
+        "retained_report_value_bytes": 0,
+        "thread_allocated_bytes": 10485664
+      }
+    ],
+    "kind": "synthetic-storage",
+    "samples": [
+      {
+        "iteration": 0,
+        "write_seconds": 2.17652011,
+        "read_seconds": 0.627100791,
+        "file_bytes": 14081803
+      },
+      {
+        "iteration": 1,
+        "write_seconds": 2.006965869,
+        "read_seconds": 0.284950601,
+        "file_bytes": 14081803
+      },
+      {
+        "iteration": 2,
+        "write_seconds": 1.896602815,
+        "read_seconds": 0.265516472,
+        "file_bytes": 14081804
+      },
+      {
+        "iteration": 3,
+        "write_seconds": 1.673879359,
+        "read_seconds": 0.29377585,
+        "file_bytes": 14081804
+      }
+    ],
+    "rank": 32,
+    "length": 64,
+    "notes": "Iteration 0 is warm-up; same JVM and local filesystem. Read allocation counters are for the calling JVM thread, not retained heap, native memory or process peak RSS. Not an urban workload."
+  },
+  "warm_medians": {
+    "write_seconds": {
+      "before": 1.941335741,
+      "after": 1.896602815,
+      "ratio_before_over_after": 1.0235858165168863
+    },
+    "read_seconds": {
+      "before": 0.387553169,
+      "after": 0.284950601,
+      "ratio_before_over_after": 1.3600714216426584
+    },
+    "file_bytes": {
+      "before": 14081803,
+      "after": 14081804,
+      "ratio_before_over_after": 0.9999999289863714
+    }
+  },
+  "projected_read_warm_medians": {
+    "full": {
+      "seconds": 0.269879447,
+      "thread_allocated_bytes": 84436544,
+      "retained_pca_weight_bytes": 12800000,
+      "retained_report_value_bytes": 1600000
+    },
+    "pca_inference": {
+      "seconds": 0.243134507,
+      "thread_allocated_bytes": 59362392,
+      "retained_pca_weight_bytes": 12800000,
+      "retained_report_value_bytes": 0
+    },
+    "dtw_inference": {
+      "seconds": 0.015464392,
+      "thread_allocated_bytes": 10485664,
+      "retained_pca_weight_bytes": 0,
+      "retained_report_value_bytes": 0
+    }
+  },
+  "validation": {
+    "scala_tests_passed": 123,
+    "suites": 34,
+    "estimation_variants_matching_reference": 100
+  },
+  "limitations": [
+    "Synthetic local storage benchmark; no Beluga urban workload or isolated process RSS benchmark.",
+    "Separate JVM runs, three measured iterations after one warmup; filesystem/cache/scheduling effects remain.",
+    "Thread allocated bytes measures the calling JVM thread only, not peak or live heap, native memory or RSS.",
+    "Logical portable model payload size is unchanged; aliases reduce duplicate physical storage when hard links are available.",
+    "Selected numeric-array admission is per read, not a shared global memory cap."
+  ]
+}

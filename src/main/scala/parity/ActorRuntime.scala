@@ -41,6 +41,7 @@ private[parity] object ActorRuntime:
       require(mb>0 && mb<=Long.MaxValue/1048576,"SIMEDAPE_DTW_MEMORY_MB must be a positive MiB count")
       mb*1048576
     }
+    private val tasks=java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()
     private val behavior: Behavior[Command]=Behaviors.setup { ctx=>
       val idle=mutable.Queue.empty[ActorRef[Work]]
       val active=mutable.Map.empty[ActorRef[Work],Submit]
@@ -51,9 +52,14 @@ private[parity] object ActorRuntime:
         serial+=1
         val ref=ctx.spawn(Behaviors.setup[Work] { child=>
           Behaviors.receiveMessage { message=>
-            workerScope.set(true)
-            val result=try Try(message.task.compute()) finally workerScope.set(false)
-            ctx.self ! Finished(child.self,message.task,result)
+            // The actor remains the bounded task owner; blocking file I/O runs on a virtual thread.
+            val task=message.task
+            java.util.concurrent.CompletableFuture.supplyAsync[Try[Unit]](()=>{
+              workerScope.set(true)
+              try Try(task.compute()) finally workerScope.remove()
+            },tasks).whenComplete((result,error)=>{
+              ctx.self ! Finished(child.self,task,if error==null then result else scala.util.Failure(error))
+            })
             Behaviors.same
           }
         },s"worker-$serial",DispatcherSelector.fromConfig("simedape.stage-worker-dispatcher"))
@@ -89,6 +95,7 @@ private[parity] object ActorRuntime:
     private val actorSystem=ActorSystem(behavior,s"simedape-runtime-${java.util.UUID.randomUUID()}",config)
     val system: ActorSystem[?]=actorSystem
     def submit(index: Int,compute: ()=>Unit,replyTo: ActorRef[Result],memoryBytes: Long=0L): Unit = actorSystem ! Submit(index,compute,replyTo,memoryBytes)
+    def stopTasks(): Unit = {tasks.shutdownNow();()}
     def snapshot(): CompletableFuture[Snapshot] =
       val result=new CompletableFuture[Snapshot]();actorSystem ! Inspect(result);result
 
@@ -109,7 +116,8 @@ private[parity] object ActorRuntime:
       }
       if stop then
         runtime.system.terminate()
-        Await.ready(runtime.system.whenTerminated,Duration.Inf)
+        try Await.ready(runtime.system.whenTerminated,30.seconds)
+        finally runtime.stopTasks()
 
   def acquire(): Lease = synchronized {
     nativeConfigured

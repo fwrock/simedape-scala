@@ -578,3 +578,86 @@ membership selection run on these bounded driver threads; they do not create a
 new numerical actor pool. Each selection retains its own working data, so memory
 scales with active selections. Existing cancellation, shutdown draining, metadata
 persistence and output ownership checks apply to both classes.
+
+
+## Model I/O and inference memory (2026-11-12)
+
+See [storage measurements](MODEL_STORAGE_PERFORMANCE.md). Native inference jobs
+no longer inherit training checkpoint behavior from `checkpoint_data=true`.
+Saved baseline checkpoints are reused only when their configuration fingerprint,
+dataset identity and payload checksum match. Jobs without reference metrics and
+with explicit partial inputs skip baseline ingestion and normalization entirely.
+When a reference needs baseline data, its raw and normalized arrays are released
+before explicit-partial inference; JVM collection/reuse is separate from RSS.
+
+Model reads omit unused vehicle memberships and report arrays. DTW-only inference
+also omits PCA weights. The clustering-report API reads report members directly,
+without materializing the rest of the model. Optional `SIMEDAPE_MODEL_MEMORY_MB`
+bounds selected numeric-array payload per read; default is maximum JVM heap.
+This is an admission estimate excluding JSON/object overhead, temporary decode
+buffers, concurrent reads and native allocations. Existing DTW reservations and
+PCA projection budgets remain independent; there is no global hard RSS cap.
+
+A PCA archive alias is a hard link to the complete immutable model checkpoint
+when supported, with a file-copy fallback. It remains a regular self-contained
+portable model. Writers replace checkpoints by rename, so later writes cannot
+change the alias. Final export reuses the current checkpoint only with unchanged
+model identity, path, size, modification time and vehicle inclusion settings.
+This reduces repeated I/O; it does not reduce the logical size of DTW/PCA payloads.
+
+## Estimation progress and road metadata (2026-11-12)
+
+Interpolation preparation is followed by explicit estimation operations. DTW path
+loading reports decompressed payload bytes for the current cluster/field and
+whether the field is in heap or a temporary disk file. Reconstruction reports
+visited series in the current cluster, including missing-series checks. PCA
+reconstruction reports aggregate visited targets across variants in its group.
+Final JSON assembly reports completed metric columns. DTW and result temporary
+file cleanup have separate phases with unknown totals. No overall ETA is guessed;
+the UI labels counters and ETA as belonging to the current operation only.
+
+The UI also shows current interpolation group and finished/selected variants.
+Finished includes failed variants; it does not mean successful results. Boundary
+messages and throttled ongoing byte/series counts appear in durable job logs.
+DTW loading checks cancellation between 1 MiB chunks and removes partial spool
+files on failure or cancellation. Blocking filesystem reads must return before a
+cancellation checkpoint can run. Valid-input numerical methods are unchanged.
+
+Inference validates road coverage before estimation. A nonempty but incomplete
+saved road map is supplemented from the configured metadata source, preserving
+existing saved entries. If model roads remain missing, estimation fails with a
+count, sample IDs and the required source fields before partial preparation or
+DTW decompression. The direct DTW batch path also validates before path loading.
+Metadata is never synthesized and missing roads are not silently discarded. A
+wrong or incomplete configured source still requires correction by the operator.
+
+## Virtual-thread DTW I/O and cache release
+
+See [DTW estimation I/O and memory](DTW_ESTIMATION_PERFORMANCE.md) for admission
+budgets, cache identity/leases, primitive metrics, cleanup and benchmark scope.
+The production build/runtime use Java 25; existing portable models remain usable.
+
+### Comparison progress
+
+The estimation pipeline's final `compare` stage publishes `comparison_progress`
+with `finished_variants`, `selected_variants` and the current `variant` in stage
+metrics. The UI displays the completed-variant count independently of the
+current operation. Operation percentages and ETA apply only to that operation,
+not the entire compare stage.
+
+Phase logs and metrics distinguish reference/result loading, context creation,
+label pairing, aggregate errors, distributions, robust statistics, worst errors,
+scatter sampling, grouped breakdowns, result writes, summary writes and report
+loading/rendering/writing. Numeric phases count processed metrics; report phases
+count figures, sections or files. Details include the variant, input file and its
+size, and current metric where applicable. A JSON read or an individual metric
+calculation can still take time between updates; resource samples continue on
+the existing telemetry timer. Cancellation is checked between metric operations
+and report items. Label indexes are shared across metrics and model context is
+constructed once for the compare stage; comparison formulas are unchanged.
+
+An old running service cannot acquire this instrumentation without deploying a
+new build. After all estimation outputs exist, compare can be run against those
+files without recomputing estimation; retain `new_simulation.json` and the
+requested `result_*.json` files in the run directory. A missing progress event in
+an older build alone is not evidence that the job has hung.

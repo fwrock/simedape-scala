@@ -12,7 +12,7 @@ final class MetricSink(destination: Path,roads: Map[String,Road]) extends AutoCl
   Files.createDirectories(destination.toAbsolutePath.getParent)
   private val scratch=Files.createTempDirectory(destination.toAbsolutePath.getParent,".metrics-")
   private val columns=Metrics.keys:+"labels"
-  private val outputs=columns.map(k=>k->Files.newBufferedWriter(scratch.resolve(k))).toMap
+  private val outputs=columns.map(k=>k->BlockingIo.writer(scratch.resolve(k))).toMap
   private var count=0
   def append(label: String,values: Array[Double]): Unit =
     val link=label.replaceFirst("-[0-9]+-[0-9]+$", "")
@@ -23,7 +23,8 @@ final class MetricSink(destination: Path,roads: Map[String,Road]) extends AutoCl
     }
     if count>0 then outputs("labels").write(',')
     outputs("labels").write(JsString(label).compactPrint);count+=1
-  def finish(missing: Missing,includeSP: Boolean,includeSeries: Boolean=true,scalars: JsObject=Json.empty): Int =
+  def finish(missing: Missing,includeSP: Boolean,includeSeries: Boolean=true,scalars: JsObject=Json.empty,progress: (Long,Long)=>Unit=(_,_)=>()): Int = BlockingIo() {
+    progress(0L,columns.size.toLong)
     outputs.values.foreach(_.close())
     val temporary=scratch.resolve("result.json")
     Using.resource(Files.newBufferedWriter(temporary)) { writer =>
@@ -38,6 +39,7 @@ final class MetricSink(destination: Path,roads: Map[String,Road]) extends AutoCl
             n=reader.read(chars)
         }
         writer.write(']')
+        progress(index+1L,columns.size.toLong)
       }
       if includeSeries then writer.write(s",\"missing_time_series\":${missing.series}")
       if includeSP then writer.write(s",\"missing_simulation_points\":${missing.simulationPoints}")
@@ -46,8 +48,10 @@ final class MetricSink(destination: Path,roads: Map[String,Road]) extends AutoCl
     }
     Files.move(temporary,destination.toAbsolutePath,StandardCopyOption.REPLACE_EXISTING)
     count
-  def close(): Unit =
+  }
+  def close(): Unit = BlockingIo() {
     outputs.values.foreach(_.close())
     if Files.exists(scratch) then
       Using.resource(Files.list(scratch))(_.iterator().asScala.foreach(Files.deleteIfExists(_)))
       Files.deleteIfExists(scratch)
+  }

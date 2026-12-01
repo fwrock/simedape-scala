@@ -22,7 +22,12 @@ object SimEDaPE:
       config.http.host, config.http.port,
       config.validation,
     )
-    val system = ActorSystem(AppGuardian(config), "simedape")
+    val drainSeconds=sys.env.get("SIMEDAPE_SHUTDOWN_SECONDS").fold(15.0)(_.toDouble)
+    require(drainSeconds>0 && drainSeconds<=300,"SIMEDAPE_SHUTDOWN_SECONDS must be in (0,300]")
+    val shutdownConfig=com.typesafe.config.ConfigFactory.parseString(
+      s"pekko.coordinated-shutdown.phases.before-actor-system-terminate.timeout=${math.ceil(drainSeconds+5).toLong}s"
+    ).withFallback(com.typesafe.config.ConfigFactory.load())
+    val system = ActorSystem(AppGuardian(config), "simedape",shutdownConfig)
     sys.addShutdownHook {
       log.info("Shutting down SimEDaPE")
       system.terminate()

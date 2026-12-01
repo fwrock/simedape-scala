@@ -1,0 +1,329 @@
+{
+  "release": "platform-2026.11.12-dtw-io",
+  "image_config_digest": "sha256:4121267c2b3466cf9f0478460512feacf79319fe7ebe3447b9b9891ce33f870a",
+  "environment": {
+    "production_runtime": "Temurin 25.0.5",
+    "container_cpus": 4,
+    "container_memory_gib": 4,
+    "heap_gib": 2,
+    "jvm_active_processor_count": 4
+  },
+  "summary": {
+    "metrics": {
+      "legacy_metrics": {
+        "seconds": 0.723966268,
+        "thread_allocated_bytes": 1151993456
+      },
+      "primitive_metrics": {
+        "seconds": 0.064130296,
+        "thread_allocated_bytes": 712168
+      }
+    },
+    "metrics_speed_ratio": 11.288989965054892,
+    "metrics_allocation_reduction_pct": 99.93817950993639,
+    "path_load_speed_ratio": 5.86909665098204,
+    "decoded_payload_reduction_pct": 85.71428571428572
+  },
+  "production_release": {
+    "seed": 519,
+    "paths": {
+      "uncached": {
+        "name": "uncached_seven_groups",
+        "seconds": 2.067839725,
+        "checksum": 80.52451083042864,
+        "iteration": 0,
+        "thread_allocated_bytes": 2049648
+      },
+      "groups": 7,
+      "cache": {
+        "closed": true,
+        "reused_payload_bytes": 169920048,
+        "hits": 42,
+        "memory_bytes": 0,
+        "disk_bytes": 0,
+        "decoded_payload_bytes": 28320008,
+        "disk_limit_bytes": 268435456,
+        "memory_limit_bytes": 0,
+        "misses": 7
+      },
+      "length": 256,
+      "count": 10000,
+      "cached": {
+        "name": "cached_seven_groups",
+        "seconds": 0.352326746,
+        "checksum": 80.52451083042864,
+        "iteration": 0,
+        "thread_allocated_bytes": 513472
+      },
+      "uncached_decoded_bytes": 198240056,
+      "cached_decoded_bytes": 28320008
+    },
+    "notes": "Metrics iteration 0 is warm-up. Calling-thread allocation is not retained heap or peak RSS. Path timings use local filesystem and warm OS caches; no urban workload or guaranteed speedup. Cold path loading runs before the reusable cache trial.",
+    "metrics_samples": [
+      {
+        "name": "legacy_metrics",
+        "seconds": 1.160310152,
+        "checksum": 5002.171154828365,
+        "iteration": 0,
+        "thread_allocated_bytes": 1160829344
+      },
+      {
+        "name": "primitive_metrics",
+        "seconds": 0.172778247,
+        "checksum": 5002.171154828365,
+        "iteration": 0,
+        "thread_allocated_bytes": 13705600
+      },
+      {
+        "name": "legacy_metrics",
+        "seconds": 0.888407663,
+        "checksum": 5002.171154828365,
+        "iteration": 1,
+        "thread_allocated_bytes": 1151993456
+      },
+      {
+        "name": "primitive_metrics",
+        "seconds": 0.066364193,
+        "checksum": 5002.171154828365,
+        "iteration": 1,
+        "thread_allocated_bytes": 712168
+      },
+      {
+        "name": "legacy_metrics",
+        "seconds": 0.723966268,
+        "checksum": 5002.171154828365,
+        "iteration": 2,
+        "thread_allocated_bytes": 1151993880
+      },
+      {
+        "name": "primitive_metrics",
+        "seconds": 0.064130296,
+        "checksum": 5002.171154828365,
+        "iteration": 2,
+        "thread_allocated_bytes": 712168
+      },
+      {
+        "name": "legacy_metrics",
+        "seconds": 0.723138703,
+        "checksum": 5002.171154828365,
+        "iteration": 3,
+        "thread_allocated_bytes": 1151993456
+      },
+      {
+        "name": "primitive_metrics",
+        "seconds": 0.063507676,
+        "checksum": 5002.171154828365,
+        "iteration": 3,
+        "thread_allocated_bytes": 712168
+      }
+    ],
+    "kind": "synthetic-dtw-io",
+    "metrics_length": 4018,
+    "metrics_series": 500
+  },
+  "production_candidate": {
+    "seed": 519,
+    "paths": {
+      "uncached": {
+        "name": "uncached_seven_groups",
+        "seconds": 2.048345435,
+        "checksum": 80.52451083042864,
+        "iteration": 0,
+        "thread_allocated_bytes": 2049872
+      },
+      "groups": 7,
+      "cache": {
+        "closed": true,
+        "reused_payload_bytes": 169920048,
+        "hits": 42,
+        "memory_bytes": 0,
+        "disk_bytes": 0,
+        "decoded_payload_bytes": 28320008,
+        "disk_limit_bytes": 268435456,
+        "memory_limit_bytes": 0,
+        "misses": 7
+      },
+      "length": 256,
+      "count": 10000,
+      "cached": {
+        "name": "cached_seven_groups",
+        "seconds": 0.326668489,
+        "checksum": 80.52451083042864,
+        "iteration": 0,
+        "thread_allocated_bytes": 525872
+      },
+      "uncached_decoded_bytes": 198240056,
+      "cached_decoded_bytes": 28320008
+    },
+    "notes": "Metrics iteration 0 is warm-up. Calling-thread allocation is not retained heap or peak RSS. Path timings use local filesystem and warm OS caches; no urban workload or guaranteed speedup. Cold path loading runs before the reusable cache trial.",
+    "metrics_samples": [
+      {
+        "name": "legacy_metrics",
+        "seconds": 1.447731948,
+        "checksum": 5002.171154828365,
+        "iteration": 0,
+        "thread_allocated_bytes": 1159438552
+      },
+      {
+        "name": "primitive_metrics",
+        "seconds": 0.229943725,
+        "checksum": 5002.171154828365,
+        "iteration": 0,
+        "thread_allocated_bytes": 3564096
+      },
+      {
+        "name": "legacy_metrics",
+        "seconds": 0.890743806,
+        "checksum": 5002.171154828365,
+        "iteration": 1,
+        "thread_allocated_bytes": 1151973632
+      },
+      {
+        "name": "primitive_metrics",
+        "seconds": 0.067571822,
+        "checksum": 5002.171154828365,
+        "iteration": 1,
+        "thread_allocated_bytes": 712152
+      },
+      {
+        "name": "legacy_metrics",
+        "seconds": 0.634342769,
+        "checksum": 5002.171154828365,
+        "iteration": 2,
+        "thread_allocated_bytes": 1151945680
+      },
+      {
+        "name": "primitive_metrics",
+        "seconds": 0.067414727,
+        "checksum": 5002.171154828365,
+        "iteration": 2,
+        "thread_allocated_bytes": 712224
+      },
+      {
+        "name": "legacy_metrics",
+        "seconds": 0.539591073,
+        "checksum": 5002.171154828365,
+        "iteration": 3,
+        "thread_allocated_bytes": 1151945440
+      },
+      {
+        "name": "primitive_metrics",
+        "seconds": 0.064855043,
+        "checksum": 5002.171154828365,
+        "iteration": 3,
+        "thread_allocated_bytes": 712152
+      }
+    ],
+    "kind": "synthetic-dtw-io",
+    "metrics_length": 4018,
+    "metrics_series": 500
+  },
+  "local_openj9_java25": {
+    "seed": 519,
+    "paths": {
+      "uncached": {
+        "name": "uncached_seven_groups",
+        "seconds": 2.680730543,
+        "checksum": 80.52451083042864,
+        "iteration": 0,
+        "thread_allocated_bytes": 1574392
+      },
+      "groups": 7,
+      "cache": {
+        "closed": true,
+        "reused_payload_bytes": 169920048,
+        "hits": 42,
+        "memory_bytes": 0,
+        "disk_bytes": 0,
+        "decoded_payload_bytes": 28320008,
+        "disk_limit_bytes": 268435456,
+        "memory_limit_bytes": 0,
+        "misses": 7
+      },
+      "length": 256,
+      "count": 10000,
+      "cached": {
+        "name": "cached_seven_groups",
+        "seconds": 0.383109408,
+        "checksum": 80.52451083042864,
+        "iteration": 0,
+        "thread_allocated_bytes": 529816
+      },
+      "uncached_decoded_bytes": 198240056,
+      "cached_decoded_bytes": 28320008
+    },
+    "notes": "Metrics iteration 0 is warm-up. Calling-thread allocation is not retained heap or peak RSS. Path timings use local filesystem and warm OS caches; no urban workload or guaranteed speedup. Cold path loading runs before the reusable cache trial.",
+    "metrics_samples": [
+      {
+        "name": "legacy_metrics",
+        "seconds": 3.330015665,
+        "checksum": 5002.171154828365,
+        "iteration": 0,
+        "thread_allocated_bytes": 1345069136
+      },
+      {
+        "name": "primitive_metrics",
+        "seconds": 0.271724737,
+        "checksum": 5002.171154828365,
+        "iteration": 0,
+        "thread_allocated_bytes": 32506112
+      },
+      {
+        "name": "legacy_metrics",
+        "seconds": 1.938462144,
+        "checksum": 5002.171154828365,
+        "iteration": 1,
+        "thread_allocated_bytes": 1342900016
+      },
+      {
+        "name": "primitive_metrics",
+        "seconds": 0.138918046,
+        "checksum": 5002.171154828365,
+        "iteration": 1,
+        "thread_allocated_bytes": 32519856
+      },
+      {
+        "name": "legacy_metrics",
+        "seconds": 1.131526158,
+        "checksum": 5002.171154828365,
+        "iteration": 2,
+        "thread_allocated_bytes": 1341641360
+      },
+      {
+        "name": "primitive_metrics",
+        "seconds": 0.136027669,
+        "checksum": 5002.171154828365,
+        "iteration": 2,
+        "thread_allocated_bytes": 33203920
+      },
+      {
+        "name": "legacy_metrics",
+        "seconds": 1.496240684,
+        "checksum": 5002.171154828365,
+        "iteration": 3,
+        "thread_allocated_bytes": 1341302664
+      },
+      {
+        "name": "primitive_metrics",
+        "seconds": 0.208475583,
+        "checksum": 5002.171154828365,
+        "iteration": 3,
+        "thread_allocated_bytes": 1048568
+      }
+    ],
+    "kind": "synthetic-dtw-io",
+    "metrics_length": 4018,
+    "metrics_series": 500
+  },
+  "validation": {
+    "scala_tests": 139,
+    "suites": 36,
+    "unchanged_valid_input_estimation_variants": 100
+  },
+  "limitations": [
+    "Synthetic component measurements on local filesystem; no Beluga total-runtime or peak RSS measurement.",
+    "Allocation counters are for the calling thread. Path loading allocations on virtual I/O threads are outside those counters.",
+    "Metrics use three measured iterations after one warm-up; path timing is one seven-group trial, with source data warm in the OS page cache.",
+    "Release path timing includes final cache cleanup. Runtime ratios can vary; candidate and development raw samples are retained."
+  ]
+}

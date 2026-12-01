@@ -70,7 +70,12 @@ object ClusterReport:
   def enrich(report: ClusterReport,model: TrainedModel,includeDtw: Boolean=true,check: ()=>Unit=()=>(),onProgress: (Int,Long,Long)=>Unit=(_,_,_)=>()): ClusterReport =
     val rows=report.summary.field("clusters").values.map { row=>
       val k=row.field("cluster").int();val additions=mutable.Map.empty[String,JsValue]
-      model.pca.get(k).foreach(c=>additions("pca_unexplained_pct")=num(math.rint((100-math.rint(c.model.varianceRatio().sum*10000)/100)*1000)/1000))
+      model.pca.get(k).foreach { c=>
+        val centering=PcaSelection.read(model.config.field("pca_training")).centering
+        additions("pca_centering")=JsString(centering)
+        additions("pca_spectrum_measure")=JsString(if centering=="simulation_point" then "residual_energy" else "centred_variance")
+        additions("pca_unexplained_pct")=num(math.rint((100-math.rint(c.model.varianceRatio().sum*10000)/100)*1000)/1000)
+      }
       if includeDtw then model.dtw.foreach { source=>
         val costs=ModelIO.finalCosts(source,k,check,(done,total)=>onProgress(k,done,total))
         check()

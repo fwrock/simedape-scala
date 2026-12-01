@@ -101,3 +101,14 @@ Beluga's deployed Scala heap was changed from 64 GiB to 128 GiB after checking
 there were no active jobs. The environment was backed up, only the Scala container
 was recreated, and its actual Java command plus health response were verified.
 This heap change did not deploy the new storage code or start a training job.
+
+## Road metadata coverage — 2026-11-12
+
+Java 25: 142 Scala tests across 36 suites passed. New regressions verify that an
+incomplete road catalogue fails during data loading before reference
+normalization, direct reference-stage calls also reject missing roads, and an
+explicit corrected catalogue overrides saved properties in memory without
+rewriting the snapshot. Reference metrics no longer silently drop missing roads.
+Six stdlib exporter tests cover JSON and read-only SQLite, HTC IDs and speed
+units, complete model-label coverage, absent properties and overwrite refusal.
+See the deployment bundle's `docs/SIMEDAPE_ROAD_METADATA.md` for repair steps.

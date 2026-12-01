@@ -14,20 +14,23 @@ import scala.util.{Try,Success,Failure,Using}
 
 /** Durable job metadata; numerical work executes outside Pekko's actor and HTTP dispatchers. */
 final class Jobs(root: Path,parallelism: Int=1,writeRecord: (Path,JsValue)=>Unit=(p,v)=>Json.write(p,v),
-  selectionParallelism: Int=1,selectionMaxParallelism: Int=ActorRuntime.defaultBudget)(using system: ActorSystem[?]) extends AutoCloseable:
+  selectionParallelism: Int=1,selectionMaxParallelism: Int=ActorRuntime.defaultBudget,
+  shutdownSeconds: Double=sys.env.get("SIMEDAPE_SHUTDOWN_SECONDS").fold(15.0)(_.toDouble))(using system: ActorSystem[?]) extends AutoCloseable:
   require(parallelism>=1 && parallelism<=256,"Job parallelism must be in [1,256]")
   require(selectionMaxParallelism>=1 && selectionMaxParallelism<=256,"Selection concurrency cap must be in [1,256]")
   require(selectionParallelism>=1 && selectionParallelism<=selectionMaxParallelism,"Selection concurrency exceeds service cap")
+  require(shutdownSeconds>0 && shutdownSeconds<=300,"SIMEDAPE_SHUTDOWN_SECONDS must be in (0,300]")
   Files.createDirectories(root)
   private val schedulingFile=root.resolve(".selection-scheduling")
   @volatile private var selectionLimit=if Files.isRegularFile(schedulingFile) then math.min(selectionMaxParallelism,Json.read(schedulingFile).field("selection_parallelism").int(selectionParallelism)) else selectionParallelism
   require(selectionLimit>=1 && selectionLimit<=selectionMaxParallelism,"Saved selection concurrency exceeds service cap")
   private val lock=new Object
   private val records=mutable.LinkedHashMap.empty[String,JsObject]
-  private val flags=mutable.Map.empty[String,AtomicBoolean]
+  private val flags=scala.collection.concurrent.TrieMap.empty[String,AtomicBoolean]
   private val closed=new AtomicBoolean(false)
   private val shutdownAck=new CompletableFuture[Unit]()
-  private val executor=Executors.newFixedThreadPool(math.max(parallelism,selectionMaxParallelism))
+  private val closeDone=new CompletableFuture[Unit]()
+  private val executor=Executors.newVirtualThreadPerTaskExecutor()
   private given ExecutionContext=ExecutionContext.fromExecutor(executor)
   def now: JsNumber = num(System.currentTimeMillis()/1000.0).asInstanceOf[JsNumber]
   private def appendLog(row: JsObject,message: String): JsObject =
@@ -121,7 +124,7 @@ final class Jobs(root: Path,parallelism: Int=1,writeRecord: (Path,JsValue)=>Unit
   },s"native-jobs-${java.util.UUID.randomUUID().toString}")
   extension (row: JsObject) private def copyFields(fields: (String,JsValue)*): JsObject = JsObject(row.fields++fields)
   private def update(id: String)(f: JsObject=>JsObject): Unit = lock.synchronized { records(id)=f(records(id));persist(id) }
-  private def cancelled(id: String): Boolean = lock.synchronized(flags.get(id).exists(_.get()))
+  private def cancelled(id: String): Boolean = flags.get(id).exists(_.get())
   def scheduling: JsObject = obj("job_parallelism"->JsNumber(parallelism),"selection_parallelism"->JsNumber(selectionLimit),
     "selection_max_parallelism"->JsNumber(selectionMaxParallelism),"exclusive_selection_lane"->JsBoolean(true))
   def configureSelection(limit: Int): CompletableFuture[JsObject] =
@@ -145,11 +148,11 @@ final class Jobs(root: Path,parallelism: Int=1,writeRecord: (Path,JsValue)=>Unit
     val id=java.util.UUID.randomUUID().toString.replace("-","")
     val selectionJob=Jobs.isParallelSelection(stages,input,recovery)
     val meta=obj("scenario_name"->JsString(config.name),"output_dir"->JsString(output.toAbsolutePath.toString),"data_source"->config.sourceDescription,
-      "training"->JsBoolean(recovery.nonEmpty || stages.exists(s=>Set("clustering","warping_paths","pca_train")(s.name)) || (!stages.exists(_.name=="selection") && config.json.field("checkpoint_data").bool() && stages.exists(s=>Set("data_load","process_dataset")(s.name)))),
+      "training"->JsBoolean(recovery.nonEmpty || Pipeline.isTrainingRun(stages,config.json.field("checkpoint_data").bool())),
       "resume_of"->recovery.map(r=>JsString(r.sourceId)).getOrElse(JsNull),"recovery"->recovery.map(_.json).getOrElse(JsNull),
       "config"->configRef,"stages"->strings(stages.map(_.name)),"stage_params"->JsObject(stages.map(s=>s.name->s.params).toMap),
       "clustering_file"->config.clustering.field("output_file",JsString("clustering")),
-      "execution"->obj("job_class"->JsString(if selectionJob then "selection" else "general"),"worker_budget"->JsNumber(ActorRuntime.defaultBudget),"coordinator"->JsString("pekko"),"heap_max_bytes"->JsNumber(Runtime.getRuntime.maxMemory())))
+      "execution"->obj("job_class"->JsString(if selectionJob then "selection" else "general"),"worker_budget"->JsNumber(ActorRuntime.defaultBudget),"worker_threads"->JsString("virtual"),"io_workers"->JsNumber(BlockingIo.parallelism),"java_version"->JsString(System.getProperty("java.version")),"coordinator"->JsString("pekko"),"heap_max_bytes"->JsNumber(Runtime.getRuntime.maxMemory())))
     val progress=obj("total"->JsNumber(stages.size),"completed"->JsNumber(0),"percent"->JsNumber(0),"current_index"->JsNull,"current_stage"->JsNull,
       "stages"->JsArray(stages.map(s=>obj("name"->JsString(s.name),"status"->JsString("pending"),"started_at"->JsNull,"elapsed"->JsNull))))
     lock.synchronized {
@@ -181,7 +184,7 @@ final class Jobs(root: Path,parallelism: Int=1,writeRecord: (Path,JsValue)=>Unit
           case "stage_start"=>s"Stage ${index+1}/${stages.size}: ${event.field("name").text()} started"
           case "stage_end"=>s"Stage ${index+1}/${stages.size}: ${event.field("name").text()} completed in ${"%.1f".formatLocal(java.util.Locale.ROOT,event.field("elapsed").number())}s"
           case "stage_failed"=>s"ERROR: ${event.field("name").text()} failed: ${event.field("error").text()}"
-          case "pipeline_start"=>s"Pipeline started: ${stages.map(_.name).mkString(" → ")}; JVM heap max ${Runtime.getRuntime.maxMemory()/1073741824.0} GiB"
+          case "pipeline_start"=>s"Pipeline started: ${stages.map(_.name).mkString(" → ")}; Java ${System.getProperty("java.version")}; virtual workers; I/O concurrency ${BlockingIo.parallelism}; JVM heap max ${Runtime.getRuntime.maxMemory()/1073741824.0} GiB"
           case "pipeline_end"=>s"Pipeline completed in ${"%.1f".formatLocal(java.util.Locale.ROOT,event.field("elapsed").number())}s"
           case _=>kind
         val summary=if index>=0 && Set("stage_end","stage_failed")(kind) then resourceSummary(changed(index)) else ""
@@ -193,22 +196,41 @@ final class Jobs(root: Path,parallelism: Int=1,writeRecord: (Path,JsValue)=>Unit
     id
   def close(): Unit =
     if closed.compareAndSet(false,true) then
-      lock.synchronized {
-        flags.values.foreach(_.set(true))
-        records.keys.toVector.foreach { id=>
-          if records(id).field("status").text()=="queued" then update(id)(_.copyFields("status"->JsString("cancelled"),"finished_at"->now))
-        }
-        executor.shutdown()
-      }
+      // Cancellation must not wait for a metadata writer holding the record lock.
+      flags.values.foreach(_.set(true))
+      executor.shutdown()
       if !system.whenTerminated.isCompleted then coordinator ! Shutdown
-    while !executor.awaitTermination(50,TimeUnit.MILLISECONDS) do ()
-    while !shutdownAck.isDone && !system.whenTerminated.isCompleted do
+      Thread.ofVirtual().name("simedape-job-drain").start(()=>{
+        try {drain();closeDone.complete(())}
+        catch case scala.util.control.NonFatal(error)=>closeDone.completeExceptionally(error)
+      })
+    try closeDone.get(math.max(1L,(shutdownSeconds*1000).toLong),TimeUnit.MILLISECONDS)
+    catch
+      case _: TimeoutException=>
+        executor.shutdownNow()
+        Thread.ofVirtual().start(()=>System.err.println("SimEDaPE shutdown deadline reached; blocked I/O/metadata may still be outstanding"))
+      case _: InterruptedException=>executor.shutdownNow();Thread.currentThread().interrupt()
+      case error: java.util.concurrent.ExecutionException=>System.err.println(s"SimEDaPE shutdown cleanup failed: ${error.getCause}")
+
+  private def drain(): Unit =
+    lock.synchronized {
+      records.keys.toVector.foreach { id=>
+        if records(id).field("status").text()=="queued" then update(id)(_.copyFields("status"->JsString("cancelled"),"finished_at"->now))
+      }
+    }
+    val deadline=System.nanoTime()+(shutdownSeconds*1000000000L).toLong
+    while !executor.isTerminated && System.nanoTime()<deadline do executor.awaitTermination(50,TimeUnit.MILLISECONDS)
+    if !executor.isTerminated then
+      executor.shutdownNow()
+      System.err.println("SimEDaPE shutdown deadline reached; cancellation was requested but blocked native/filesystem I/O may still be outstanding")
+    while !shutdownAck.isDone && !system.whenTerminated.isCompleted && System.nanoTime()<deadline do
       try shutdownAck.get(50,TimeUnit.MILLISECONDS)
       catch case _: TimeoutException=>()
     if !shutdownAck.isDone then
       lock.synchronized {
         records.keys.toVector.foreach { id=>
-          if Set("queued","running")(records(id).field("status").text()) then update(id)(_.copyFields("status"->JsString("cancelled"),"finished_at"->now))
+          if Set("queued","running")(records(id).field("status").text()) then update(id)(row=>appendLog(row.copyFields("status"->JsString("failed"),"finished_at"->now,
+            "error"->JsString("Shutdown completed before this job drained; cancellation was requested and blocked I/O may still be outstanding")),"Shutdown deadline/system termination prevented confirmation of job cleanup"))
         }
       }
       shutdownAck.complete(())

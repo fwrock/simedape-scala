@@ -53,7 +53,9 @@ private[parity] object RunActors:
           if !awaitingFinal then
             awaitingFinal=true;ref ! Abort(new CancellationException("Run interrupted"))
       try done.get()
-      catch case error: ExecutionException=>throw error.getCause
+      catch
+        case error: ExecutionException=>throw error.getCause
+        case error: CancellationException if error.getCause!=null=>throw error.getCause
     finally
       if !done.isDone then ref ! Abort(new CancellationException("Run stopped"))
       if interrupted then Thread.currentThread().interrupt()

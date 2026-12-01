@@ -24,11 +24,18 @@ object Estimator:
     if variant.family=="dtw" then (model.length,variant.interpolation.getOrElse("tslearn"))
     else if variant.family=="pca" && variant.method=="sp" && variant.interpolation.isEmpty then (model.length,"tslearn")
     else (partial.maxSize,"tslearn")
-  def estimate(model: TrainedModel,partial: Prepared,variant: Variant,percentage: Double,check: ()=>Unit=()=>())(emit: (String,Array[Double])=>Unit): Missing =
+  def estimate(model: TrainedModel,partial: Prepared,variant: Variant,percentage: Double,check: ()=>Unit=()=>(),onProgress: (Long,Long)=>Unit=(_,_)=>())(emit: (String,Array[Double])=>Unit): Missing =
     check()
     require(percentage>=0 && percentage<=100,"percentage_sample must be in [0,100]")
     def prune(values: Array[Double]): Array[Double] = values.map(v=>if v<0 then 0.0 else v)
-    def filtered(cluster: PCACluster,weights: Array[Double]): Array[Double] = if variant.eigenvalueFilter then cluster.model.filter(weights) else weights
+    val fixedOrigin=model.config.field("pca_training").field("centering").text("cluster_mean")=="simulation_point"
+    def filtered(cluster: PCACluster,weights: Array[Double]): Array[Double] =
+      if !variant.eigenvalueFilter then weights
+      else if !fixedOrigin then cluster.model.filter(weights)
+      else
+        // Null residual directions carry no information, including zero-energy clusters.
+        val eigenvalues=cluster.model.eigenvalues();val noise=eigenvalues.last
+        Array.tabulate(weights.length)(i=>if eigenvalues(i)+noise>0 then weights(i)*eigenvalues(i)/(eigenvalues(i)+noise) else 0d)
     var missingSP=0;var missingSeries=0
     val observed=partial.dataset.index
     if variant.family=="dtw" then
@@ -69,6 +76,8 @@ object Estimator:
             clusterWeights(k)=weights
           }
         }
+      var lastProgress=System.nanoTime()
+      onProgress(0L,model.labels.size.toLong)
       model.labels.zipWithIndex.foreach { (label,target) =>
         check()
         val link=label.replaceFirst("-[0-9]+-[0-9]+$", "")
@@ -107,30 +116,48 @@ object Estimator:
           reconstruction match
             case Some(values) => emit(label,prune(values))
             case None => missingSeries+=1
+        val now=System.nanoTime()
+        if target+1==model.labels.size || now-lastProgress>=2000000000L then
+          lastProgress=now;onProgress(target+1L,model.labels.size.toLong)
       }
     Missing(missingSP,missingSeries)
 
   /** One path read and one translation per target for every DTW normalization in a preparation group. */
-  def dtwBatch(model: TrainedModel,partial: Prepared,variants: Vector[Variant],percentage: Double,check: ()=>Unit=()=>())(emit: (Variant,String,Array[Double])=>Unit): Missing =
+  def dtwBatch(model: TrainedModel,partial: Prepared,variants: Vector[Variant],percentage: Double,check: ()=>Unit=()=>(),onPhase: PhaseProgress=>Unit=_=>(),reuseOutput: Boolean=false,pathCache: Option[DtwPathCache]=None)(emit: (Variant,String,Array[Double])=>Unit): Missing =
     check()
     require(variants.forall(_.family=="dtw") && percentage>=0 && percentage<=100,"Invalid DTW batch")
     val source=model.dtw.getOrElse(throw IllegalArgumentException("Model has no DTW paths"))
     val observed=partial.dataset.index;var missingSP=0;var missingSeries=0
+    // Validate before decompressing potentially multi-gigabyte paths.
+    Pipeline.requireRoads(model)
     for k<-0 until model.clusters.count do
       check()
       val members=model.clusters.members(k);val sp=model.labels(model.clusters.simulationPoints(k))
       if !observed.contains(sp) then missingSP+=members.length
       else
-        Using.resource(ModelIO.paths(source,k)) { paths=>
+        val context=obj("cluster"->JsNumber(k+1),"clusters"->JsNumber(model.clusters.count),"variants"->strings(variants.map(_.key)))
+        var field=""
+        Using.resource(ModelIO.paths(source,k,pathCache=pathCache,check=check,progress=(key,done,total,disk)=>{
+          onPhase(PhaseProgress("dtw_path_load",Some(done),Some(total),"bytes",
+            JsObject(context.fields++Map("field"->JsString(key),"storage"->JsString(if disk then "temporary_disk" else "heap"))),restart=key!=field))
+          field=key
+        },cacheHit=(key,bytes)=>onPhase(PhaseProgress("dtw_cache",Some(bytes),Some(bytes),"bytes",
+          JsObject(context.fields++Map("field"->JsString(key),"reused"->JsBoolean(true))),restart=true)))) { paths=>
+          onPhase(PhaseProgress("dtw_reconstruct",Some(0L),Some(members.length.toLong),"series",context,restart=true))
+          var last=System.nanoTime()
           val spSeries=partial.normalized(observed(sp))
+          val needPartial=variants.exists(_.method!="base");val needBaseline=variants.exists(_.method=="base")
+          val translated=new Array[Double](spSeries.length);val baseline=new Array[Double](model.length)
+          val restored=if reuseOutput then new Array[Double](model.length) else Array.empty[Double]
           members.zipWithIndex.foreach { (target,local)=>
             check()
             val label=model.labels(target)
             observed.get(label) match
               case None=>missingSeries+=1
               case Some(index)=>
-                val translated=if variants.exists(_.method!="base") then paths.translate(local,spSeries) else Array.empty[Double]
-                val baseline=if variants.exists(_.method=="base") then paths.translate(local,model.clusters.centroids(k)) else Array.empty[Double]
+                if needPartial && needBaseline then paths.translatePairInto(local,spSeries,translated,model.clusters.centroids(k),baseline)
+                else if needPartial then paths.translateInto(local,spSeries,translated)
+                else paths.translateInto(local,model.clusters.centroids(k),baseline)
                 variants.foreach { v=>
                   val factor=v.method match
                     case "base"=>0.0
@@ -139,9 +166,17 @@ object Estimator:
                     case "wavg"=>percentage/100
                     case _=>throw IllegalArgumentException("Invalid normalization")
                   val (mean,std)=if factor.isPosInfinity then (partial.means(index),partial.stds(index)) else ((model.means(target)+factor*partial.means(index))/(1+factor),(model.stds(target)+factor*partial.stds(index))/(1+factor))
-                  emit(v,label,(if v.method=="base" then baseline else translated).map(x=>math.max(0,x*std+mean)))
+                  val values=if v.method=="base" then baseline else translated
+                  val out=if reuseOutput then restored else new Array[Double](values.length)
+                  var i=0
+                  while i<values.length do {out(i)=math.max(0,values(i)*std+mean);i+=1}
+                  emit(v,label,out)
                 }
+            val now=System.nanoTime()
+            if local+1==members.length || now-last>=2000000000L then
+              last=now;onPhase(PhaseProgress("dtw_reconstruct",Some(local+1L),Some(members.length.toLong),"series",context))
           }
+          onPhase(PhaseProgress("dtw_path_cleanup",details=context,restart=true))
         }
     Missing(missingSP,missingSeries)
 

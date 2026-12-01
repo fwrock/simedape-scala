@@ -115,9 +115,9 @@ object Training:
 
   def pca(model: TrainedModel,data: Prepared,components: Int,progress: String=>Unit=_=>(),
     workers: Int=ActorRuntime.workers("SIMEDAPE_MODEL_WORKERS"),check: ()=>Unit=()=>(),onPhase: PhaseProgress=>Unit=_=>(),
-    recovered: Map[Int,PCACluster]=Map.empty,onCluster: (Int,PCACluster)=>Unit=(_,_)=>(),varianceTarget: Option[Double]=None): TrainedModel =
+    recovered: Map[Int,PCACluster]=Map.empty,onCluster: (Int,PCACluster)=>Unit=(_,_)=>(),varianceTarget: Option[Double]=None,centering: String="cluster_mean"): TrainedModel =
     require(components>0,"n_components must be positive")
-    val selection=PcaSelection(if varianceTarget.nonEmpty then "variance" else "components",components,varianceTarget.getOrElse(.95))
+    val selection=PcaSelection(if varianceTarget.nonEmpty then "variance" else "components",components,varianceTarget.getOrElse(.95),centering)
     val weightReservations=new java.util.concurrent.atomic.AtomicLong()
     val weightBudget=Runtime.getRuntime.maxMemory()/4
     val fitted=new Array[PCACluster](model.clusters.count)
@@ -139,7 +139,7 @@ object Training:
     observe()
     StageActors.run(model.clusters.count,workers,observe,k=>{
       onCluster(k,fitted(k));completed+=1
-      progress(s"PCA cluster ${k+1}/${model.clusters.count}: ${fitted(k).model.components().length} components; saved; explained variance ${fitted(k).model.varianceRatio().sum*100}%")
+      progress(s"PCA cluster ${k+1}/${model.clusters.count}: ${fitted(k).model.components().length} components; saved; retained spectrum ${fitted(k).model.varianceRatio().sum*100}%")
       observe()
     }) { (k,guard)=>
       val members=model.clusters.members(k)
@@ -155,13 +155,15 @@ object Training:
           messages.add(s"PCA cluster ${k+1}: $n series × ${model.length} samples; solver=${if streamed then "batched covariance" else "SVD"}")
           val readRow: java.util.function.IntFunction[Array[Double]]=i=>{guard();data.raw(members(i))}
           val update: java.util.function.LongConsumer=done=>{guard();doneRows.addAndGet(done-previous);previous=done;()}
+          val origin=if centering=="simulation_point" then data.raw(model.clusters.simulationPoints(k)) else null
+          messages.add(s"PCA cluster ${k+1}: centering=$centering; spectrum=${if origin==null then "centred variance" else "residual energy around training simulation point"}")
           val pca=if streamed then
             varianceTarget match
-              case Some(target)=>PCAModel.fitBatchedVariance(n,model.length,target,1024,readRow,update)
-              case None=>PCAModel.fitBatched(n,model.length,components,1024,readRow,update)
+              case Some(target)=>PCAModel.fitBatchedAboutVariance(n,model.length,target,1024,readRow,update,origin)
+              case None=>PCAModel.fitBatchedAbout(n,model.length,components,1024,readRow,update,origin)
           else
             val raw=members.map(i=>{guard();data.raw(i)})
-            guard();val result=varianceTarget.fold(PCAModel.fit(raw,components))(target=>PCAModel.fitVariance(raw,target))
+            guard();val result=varianceTarget.fold(PCAModel.fitAbout(raw,components,origin))(target=>PCAModel.fitAboutVariance(raw,target,origin))
             doneRows.addAndGet(2L*n);result
           val bytes=Math.multiplyExact(n.toLong,pca.components().length*8L+32L)
           require(weightReservations.addAndGet(bytes)<=weightBudget,

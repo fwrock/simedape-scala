@@ -1,6 +1,7 @@
 package org.interscity.htc.parity
 
 import spray.json.*
+import com.fasterxml.jackson.core.{JsonFactory,JsonGenerator,JsonToken}
 import Json.*
 import java.io.{InputStream,OutputStream,DataOutputStream,BufferedInputStream,BufferedOutputStream,ByteArrayInputStream,ByteArrayOutputStream}
 import java.nio.{ByteBuffer,ByteOrder}
@@ -15,6 +16,7 @@ final case class PCACluster(model: PCAModel,members: Array[Int],trainWeights: Ar
 final case class TrainedModel(config: JsObject,labels: Vector[String],clusters: Clusters,means: Array[Double],stds: Array[Double],
   roads: Map[String,Road],vehicles: Vector[Vector[String]],pca: Map[Int,PCACluster]=Map.empty,dtw: Option[Path]=None,report: Option[ClusterReport]=None,streetVehicles: Map[String,Vector[Vector[String]]]=Map.empty,storedSimulationVehicles: Option[JsObject]=None):
   lazy val index: Map[String,Int] = labels.zipWithIndex.toMap
+  private[parity] lazy val missingRoadMetadata: Vector[String] = labels.iterator.map(_.replaceFirst("-[0-9]+-[0-9]+$", "")).filterNot(roads.contains).toSet.toVector.sorted
   def size: Int = means.length
   def length: Int = clusters.centroids(0).length
   def simulationPointVehicles: JsObject = storedSimulationVehicles.getOrElse(JsObject(clusters.simulationPoints.toVector.map { i=>
@@ -132,41 +134,87 @@ final class ClusterPaths private[parity](private val arrays: Map[String,PathArra
     if end>start then Some(arrays("d").number(end-1)) else None
   }.toVector
   def translate(index: Int,source: Array[Double]): Array[Double] =
-    val out=new Array[Double](source.length)
+    val out=new Array[Double](source.length);translateInto(index,source,out);out
+  def translateInto(index: Int,source: Array[Double],out: Array[Double]): Unit =
+    translatePairInto(index,source,out,null,null)
+  /** Share one path traversal for partial and baseline reconstructions. */
+  def translatePairInto(index: Int,source: Array[Double],out: Array[Double],second: Array[Double],other: Array[Double]): Unit =
+    require(index>=0 && index<size && out.length==source.length,"Invalid translation buffer")
+    require(second==null || (other!=null && second.length==other.length),"Invalid second translation buffer")
+    java.util.Arrays.fill(out,0.0)
+    if other!=null then java.util.Arrays.fill(other,0.0)
     var i=arrays("i0").integer(index).toInt;var j=arrays("j0").integer(index).toInt
     val start=arrays("offsets").integer(index);val end=arrays("offsets").integer(index+1)
-    var previous=0.0
-    var pos=start
+    var previous=0.0;var pos=start
     while pos<end do
       i+=arrays("di").integer(pos).toInt;j+=arrays("dj").integer(pos).toInt
       val cost=arrays("d").number(pos)
       val delta=if pos==start then cost else math.sqrt(math.max(0,cost*cost-previous*previous))
-      out(j)=source(i)+(if arrays("fun").integer(pos)!=0 then -delta else delta)
+      val signed=if arrays("fun").integer(pos)!=0 then -delta else delta
+      out(j)=source(i)+signed
+      if other!=null then other(j)=second(i)+signed
       previous=cost;pos+=1
-    out
 
 object ModelIO:
+  private val jsonFactory=new JsonFactory().disable(JsonGenerator.Feature.AUTO_CLOSE_TARGET)
+  def modelMemoryBudgetBytes: Long = sys.env.get("SIMEDAPE_MODEL_MEMORY_MB").map(_.trim).filter(_.nonEmpty).fold(Runtime.getRuntime.maxMemory()) { value=>
+    val mb=value.toLong
+    require(mb>0 && mb<=Long.MaxValue/1048576,"SIMEDAPE_MODEL_MEMORY_MB must be a positive MiB count")
+    mb*1048576
+  }
+  private def admitArrays(zip: ZipFile,budget: Long,includePca: Boolean,includeReport: Boolean,reportOnly: Boolean=false): Unit =
+    require(budget>0,"Model primitive-array memory budget must be positive")
+    val arrays=zip.entries().asScala.filter { e=>
+      e.getName.endsWith(".npy") && ((!reportOnly && e.getName.startsWith("clustering/")) ||
+        (!reportOnly && includePca && e.getName.startsWith("pca/")) || (includeReport && e.getName.startsWith("report/")))
+    }
+    val required=arrays.foldLeft(0L) { (total,entry)=>
+      val header=Using.resource(zip.getInputStream(entry))(Npy.readHeader)
+      val width=if entry.getName=="clustering/labels.npy" then 4L else 8L
+      Math.addExact(total,Math.multiplyExact(header.elements,width))
+    }
+    require(required<=budget,s"Selected model arrays require at least $required primitive bytes, exceeding the per-read budget ($budget bytes). Select fewer model components, increase SIMEDAPE_MODEL_MEMORY_MB within available memory, or use a larger heap.")
+
+  private def stringArray(parser: com.fasterxml.jackson.core.JsonParser): Vector[String] =
+    require(parser.currentToken()==JsonToken.START_ARRAY,"Expected model string array")
+    val values=Vector.newBuilder[String]
+    while parser.nextToken()!=JsonToken.END_ARRAY do
+      require(parser.currentToken()==JsonToken.VALUE_STRING,"Invalid model string array")
+      values+=parser.getText
+    values.result()
   val format="simedape.model.v1"
   val pathKeys=Vector("offsets","i0","j0","di","dj","d","fun")
   private val storedPathKeys=pathKeys:+"final_costs"
-  def paths(source: Path,cluster: Int,fields: Vector[String]=pathKeys,maxInMemoryBytes: Long=8L*1024*1024): ClusterPaths =
+  def paths(source: Path,cluster: Int,fields: Vector[String]=pathKeys,maxInMemoryBytes: Long=8L*1024*1024,check: ()=>Unit=()=>(),progress: (String,Long,Long,Boolean)=>Unit=(_,_,_,_)=>(),pathCache: Option[DtwPathCache]=None,
+    cacheHit: (String,Long)=>Unit=(_,_)=>()): ClusterPaths = BlockingIo(check) {
     require(maxInMemoryBytes>=0,"Negative path array memory threshold")
     val isParts=Files.isDirectory(source)
     val file=if isParts then source.resolve(s"cluster_$cluster.wpz") else source
     val prefix=if isParts then "" else s"dtw/cluster_$cluster/"
     val loaded=scala.collection.mutable.ArrayBuffer.empty[(String,PathArray)]
-    val cache=Path.of(sys.env.get("SIMEDAPE_PATH_CACHE_DIR").map(_.trim).filter(_.nonEmpty).getOrElse(file.toAbsolutePath.getParent.toString))
+    val directory=Path.of(sys.env.get("SIMEDAPE_PATH_CACHE_DIR").map(_.trim).filter(_.nonEmpty).getOrElse(file.toAbsolutePath.getParent.toString))
     try
       Using.resource(new ZipFile(file.toFile)) { zip =>
         fields.foreach { key=>
           val entry=Option(zip.getEntry(s"$prefix$key.npy")).getOrElse(throw IllegalArgumentException(s"Model has no DTW cluster $cluster"))
-          val array=Using.resource(zip.getInputStream(entry))(s=>PathArray.read(s,maxInMemoryBytes,cache))
+          var last=0L
+          val update: (Long,Long,Boolean)=>Unit=(done,total,disk)=>{
+            val now=System.nanoTime()
+            if done==0 || done==total || now-last>=2000000000L then
+              last=now;progress(key,done,total,disk)
+          }
+          val array=pathCache match
+            case None=>Using.resource(zip.getInputStream(entry))(s=>PathArray.read(s,maxInMemoryBytes,directory,check,update))
+            case Some(cache)=>
+              val identity=s"${file.toAbsolutePath.normalize()}:${Files.size(file)}:${Files.getLastModifiedTime(file)}:${entry.getName}:${entry.getCrc}:${entry.getSize}"
+              cache.read(identity,()=>zip.getInputStream(entry),maxInMemoryBytes,check,update,bytes=>cacheHit(key,bytes))
           loaded+=key->array
         }
       }
       new ClusterPaths(loaded.toMap)
     catch case scala.util.control.NonFatal(error)=>
       loaded.foreach(_._2.close());throw error
+  }
   /** Diagnostics stream only final costs. Legacy archives are scanned without spilling
     * their multi-gigabyte cost field to disk; new archives contain a compact summary.
     */
@@ -308,9 +356,18 @@ object ModelIO:
     try
       Using.resource(new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(temporary)))) { zip =>
         def entry(name: String,info: JsObject)(write: OutputStream=>Unit): Unit =
-          val item=new ZipEntry(name);zip.putNextEntry(item);write(zip);zip.closeEntry()
+          val item=new ZipEntry(name);zip.putNextEntry(item)
+          // Buffer above the deflater: scalar primitive writes otherwise invoke compression once per value.
+          val buffered=new BufferedOutputStream(zip,65536)
+          write(buffered);buffered.flush();zip.closeEntry()
           members(name)=JsObject(info.fields++Map("raw_bytes"->JsNumber(item.getSize),"stored_bytes"->JsNumber(item.getCompressedSize)))
         def json(name: String,value: JsValue): Unit = entry(s"$name.json",obj("kind"->JsString("json")))(_.write(value.compactPrint.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+        def streamJson(name: String)(write: JsonGenerator=>Unit): Unit =
+          entry(s"$name.json",obj("kind"->JsString("json"))) { out=>
+            Using.resource(jsonFactory.createGenerator(out))(write)
+          }
+        def stringsTo(generator: JsonGenerator,values: Iterable[String]): Unit =
+          generator.writeStartArray();values.foreach(generator.writeString);generator.writeEndArray()
         def doubles(name: String,shape: Seq[Int],values: Iterator[Double]): Unit =
           entry(s"$name.npy",obj("kind"->JsString("array"),"dtype"->JsString("float64"),"shape"->ints(shape))) { out =>
             out.write(Npy.header("<f8",shape));values.foreach(Npy.writeDouble(out,_))
@@ -323,12 +380,20 @@ object ModelIO:
         doubles("clustering/centroids",Seq(model.clusters.count,model.length),model.clusters.centroids.iterator.flatMap(_.iterator))
         doubles("clustering/mean",Seq(model.size),model.means.iterator);doubles("clustering/std",Seq(model.size),model.stds.iterator)
         json("clustering/meta",obj("number_of_clusters"->JsNumber(model.clusters.count),"mean_shape"->ints(Seq(model.size,1,1))))
-        json("json/time_series_labels",strings(model.labels));json("json/simulation_points_indexs",ints(model.clusters.simulationPoints.toVector))
+        streamJson("json/time_series_labels")(g=>stringsTo(g,model.labels))
+        json("json/simulation_points_indexs",ints(model.clusters.simulationPoints.toVector))
         json("json/simulation_points_labels",strings(model.clusters.simulationPoints.toVector.map(model.labels)))
         json("json/simulation_points_vehicles",model.simulationPointVehicles)
-        json("json/clustering_vehicles",JsObject((0 until model.clusters.count).map(k=>k.toString->strings(model.clusters.members(k).toVector.flatMap(model.vehicles).distinct.sorted)).toMap))
+        streamJson("json/clustering_vehicles") { g=>
+          g.writeStartObject()
+          for k<-0 until model.clusters.count do
+            g.writeFieldName(k.toString);stringsTo(g,model.clusters.members(k).toVector.flatMap(model.vehicles).distinct.sorted)
+          g.writeEndObject()
+        }
         if includeVehicles then
-          json("json/street_series_vehicles",JsArray(model.vehicles.map(strings)))
+          streamJson("json/street_series_vehicles") { g=>
+            g.writeStartArray();model.vehicles.foreach(values=>stringsTo(g,values));g.writeEndArray()
+          }
         json("json/street_info",JsObject(model.roads.map((id,r)=>id->r.json)))
         model.dtw.foreach { source =>
           if Files.isDirectory(source) then
@@ -376,7 +441,7 @@ object ModelIO:
         val pcaInfo=if model.pca.isEmpty then JsNull else
           val savedSelection=model.config.field("pca_training")
           val selection=PcaSelection.read(savedSelection)
-          obj("clusters"->JsNumber(model.pca.size),"n_components"->JsNumber(model.pca.values.map(_.model.components().length).max),
+          obj("centering"->JsString(selection.centering),"spectrum_measure"->JsString(if selection.centering=="simulation_point" then "residual_energy" else "centred_variance"),"clusters"->JsNumber(model.pca.size),"n_components"->JsNumber(model.pca.values.map(_.model.components().length).max),
             "selection"->(if savedSelection==JsNull then JsNull else selection.json),"explained_variance_pct_mean"->num(math.rint(model.pca.values.map(c=>c.model.varianceRatio().sum*100).sum/model.pca.size*100)/100),
             "per_cluster"->JsArray(model.pca.toVector.sortBy(_._1).map { (k,c)=>
               val variance=c.model.varianceRatio().sum
@@ -395,19 +460,30 @@ object ModelIO:
       JsObject(manifest.fields+("file_bytes"->JsNumber(Files.size(file))))
     finally Files.deleteIfExists(temporary)
 
-  def read(file: Path,roads: Map[String,Road]=Map.empty): TrainedModel = Using.resource(new ZipFile(file.toFile)) { zip =>
+  def read(file: Path,roads: Map[String,Road]=Map.empty,includeVehicles: Boolean=true,
+    includeReport: Boolean=true,includePca: Boolean=true,maxPrimitiveBytes: Long=modelMemoryBudgetBytes): TrainedModel = Using.resource(new ZipFile(file.toFile)) { zip =>
     def json(name: String): JsValue = Using.resource(zip.getInputStream(Option(zip.getEntry(s"$name.json")).getOrElse(throw IllegalArgumentException(s"Missing model member $name"))))(s=>new String(s.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8).parseJson)
     def array(name: String): Npy.ArrayData = Using.resource(zip.getInputStream(Option(zip.getEntry(s"$name.npy")).getOrElse(throw IllegalArgumentException(s"Missing array $name"))))(Npy.read)
     val manifest=json("manifest");require(manifest.field("format").text()==format,"Unsupported model format")
+    admitArrays(zip,maxPrimitiveBytes,includePca,includeReport)
     val meta=json("clustering/meta");val count=meta.field("number_of_clusters").int()
-    val labels=json("json/time_series_labels").names
+    val labels=Using.resource(jsonFactory.createParser(zip.getInputStream(zip.getEntry("json/time_series_labels.json")))) { parser=>
+      parser.nextToken();val values=stringArray(parser);require(parser.nextToken()==null,"Extra model labels");values
+    }
     val group=array("clustering/labels");require(group.size==labels.size,"Clustering labels do not match series")
     val rawCentroids=array("clustering/centroids");val length=rawCentroids.shape(1)
     val centroids=Array.tabulate(count)(k=>Array.tabulate(length)(j=>rawCentroids.number(k*length+j)))
     val clusters=Clusters(Array.tabulate(group.size)(i=>group.integer(i).toInt),centroids,json("json/simulation_points_indexs").values.map(_.int()).toArray)
     val roadMap=if zip.getEntry("json/street_info.json")==null then roads else json("json/street_info").asJsObject.fields.map { (id,v)=>val xs=v.values;id->Road(id,xs(0).number(),xs(1).number(),xs(2).number()) }
-    val vehicles=if zip.getEntry("json/street_series_vehicles.json")==null then Vector.fill(labels.size)(Vector.empty[String]) else json("json/street_series_vehicles").values.map(_.names)
-    val pca=if zip.getEntry("pca/meta.json")==null then Map.empty[Int,PCACluster] else json("pca/meta").field("clusters").values.map { key =>
+    val vehicles=if !includeVehicles || zip.getEntry("json/street_series_vehicles.json")==null then Vector.fill(labels.size)(Vector.empty[String]) else
+      Using.resource(jsonFactory.createParser(zip.getInputStream(zip.getEntry("json/street_series_vehicles.json")))) { parser=>
+        require(parser.nextToken()==JsonToken.START_ARRAY,"Invalid model vehicle memberships")
+        val rows=Vector.newBuilder[Vector[String]]
+        while parser.nextToken()!=JsonToken.END_ARRAY do rows+=stringArray(parser)
+        require(parser.nextToken()==null,"Extra model vehicle memberships")
+        val values=rows.result();require(values.size==labels.size,"Vehicle memberships do not match model labels");values
+      }
+    val pca=if !includePca || zip.getEntry("pca/meta.json")==null then Map.empty[Int,PCACluster] else json("pca/meta").field("clusters").values.map { key =>
       val k=key.int();val info=json(s"pca/cluster_$k/info");val components=array(s"pca/cluster_$k/components");val rank=components.shape(0)
       val p=PCAModel(array(s"pca/cluster_$k/mean").doubles,Array.tabulate(rank)(i=>Array.tabulate(length)(j=>components.number(i*length+j))),
         array(s"pca/cluster_$k/explained_variance").doubles,array(s"pca/cluster_$k/explained_variance_ratio").doubles,info.field("size").int())
@@ -418,10 +494,42 @@ object ModelIO:
     }.toMap
     val model=TrainedModel(manifest.field("meta",empty).asJsObject,labels,clusters,array("clustering/mean").doubles,array("clustering/std").doubles,
       roadMap,vehicles,pca,if zip.getEntry("dtw/cluster_0/offsets.npy")!=null then Some(file.toAbsolutePath) else None,
-      if zip.getEntry("report/summary.json")==null then None else Some(ClusterReport(json("report/summary").asJsObject,
-        zip.entries().asScala.filter(e=>e.getName.startsWith("report/") && e.getName.endsWith(".npy")).map { e=>
-          val a=Using.resource(zip.getInputStream(e))(Npy.read)
-          e.getName.stripPrefix("report/").stripSuffix(".npy")->ReportArray(a.shape,a.doubles,if a.dtype.charAt(1)=='i' then "int64" else if a.width==8 then "float64" else "float32")
-        }.toMap)))
-    model.copy(storedSimulationVehicles=if zip.getEntry("json/simulation_points_vehicles.json")==null then None else Some(json("json/simulation_points_vehicles").asJsObject))
+      if includeReport then readReport(zip) else None)
+
+    model.copy(storedSimulationVehicles=if !includeVehicles || zip.getEntry("json/simulation_points_vehicles.json")==null then None else Some(json("json/simulation_points_vehicles").asJsObject))
+  }
+
+  private def readReport(zip: ZipFile): Option[ClusterReport] =
+    Option(zip.getEntry("report/summary.json")).map { entry=>
+      val summary=Using.resource(zip.getInputStream(entry))(s=>new String(s.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8).parseJson.asJsObject)
+      val arrays=zip.entries().asScala.filter(e=>e.getName.startsWith("report/") && e.getName.endsWith(".npy")).map { e=>
+        val a=Using.resource(zip.getInputStream(e))(Npy.read)
+        e.getName.stripPrefix("report/").stripSuffix(".npy")->ReportArray(a.shape,a.doubles,if a.dtype.charAt(1)=='i' then "int64" else if a.width==8 then "float64" else "float32")
+      }.toMap
+      ClusterReport(summary,arrays)
+    }
+
+  /** Checkpoints are replaced by rename, so a hard-linked alias remains an immutable snapshot. */
+  def snapshot(source: Path,destination: Path): Unit =
+    val original=source.toAbsolutePath.normalize();val target=destination.toAbsolutePath.normalize()
+    if original!=target then Storage.writing(target,"Snapshot portable model") {
+      Files.createDirectories(target.getParent)
+      val scratch=Files.createTempDirectory(target.getParent,".model-snapshot-")
+      val temporary=scratch.resolve("model")
+      try
+        try Files.createLink(temporary,original)
+        catch case _: UnsupportedOperationException | _: java.nio.file.FileSystemException=>Files.copy(original,temporary)
+        try Files.move(temporary,target,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
+        catch case _: java.nio.file.AtomicMoveNotSupportedException=>Files.move(temporary,target,StandardCopyOption.REPLACE_EXISTING)
+      finally
+        Files.deleteIfExists(temporary);Files.deleteIfExists(scratch)
+    }
+
+  /** Report requests must not deserialize PCA weights or vehicle memberships into the service heap. */
+  def clusteringReport(file: Path,maxPrimitiveBytes: Long=modelMemoryBudgetBytes): ClusterReport = Using.resource(new ZipFile(file.toFile)) { zip=>
+    val manifest=Option(zip.getEntry("manifest.json")).getOrElse(throw IllegalArgumentException("Missing model manifest"))
+    val metadata=Using.resource(zip.getInputStream(manifest))(s=>new String(s.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8).parseJson)
+    require(metadata.field("format").text()==format,"Unsupported model format")
+    admitArrays(zip,maxPrimitiveBytes,includePca=false,includeReport=true,reportOnly=true)
+    readReport(zip).getOrElse(throw new java.io.FileNotFoundException("Model has no clustering report"))
   }
